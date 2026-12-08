@@ -193,6 +193,36 @@ class BinaryMetricAccumulator:
 
         return stats
 
+    def threshold_at_recall(self, min_recall):
+        """Highest-precision score threshold achieving recall >= min_recall."""
+        if not self.all_scores:
+            return 0.5
+        scores = torch.cat(self.all_scores).numpy()
+        labels = torch.cat(self.all_labels).numpy()
+        if labels.min() == labels.max():
+            return 0.5
+        prec_curve, rec_curve, thresholds = precision_recall_curve(labels, scores)
+        mask = rec_curve[:-1] >= min_recall
+        if not mask.any():
+            return 0.0
+        idxs = mask.nonzero()[0]
+        return float(thresholds[idxs[prec_curve[:-1][mask].argmax()]])
+
+    def metrics_at_threshold(self, threshold):
+        """Precision, recall, and F1 evaluated at a fixed score threshold."""
+        if not self.all_scores:
+            return {"precision": 0.0, "recall": 0.0, "f1": 0.0}
+        scores = torch.cat(self.all_scores).numpy()
+        labels = torch.cat(self.all_labels).numpy().astype(bool)
+        pred = scores >= threshold
+        tp = int((pred & labels).sum())
+        fp = int((pred & ~labels).sum())
+        fn = int((~pred & labels).sum())
+        precision = tp / (tp + fp + 1e-8)
+        recall = tp / (tp + fn + 1e-8)
+        f1 = 2 * precision * recall / (precision + recall + 1e-8)
+        return {"precision": precision, "recall": recall, "f1": f1}
+
 
 # --- Data Structures ---
 class TensorDict(dict):
