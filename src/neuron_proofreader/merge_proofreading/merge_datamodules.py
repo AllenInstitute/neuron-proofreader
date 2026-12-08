@@ -361,8 +361,31 @@ class BrainDataset:
             n_neg_used = self.max_brain_examples - n_pos_used
 
         pos_idxs = np.random.choice(n_pos, size=n_pos_used, replace=False)
-        neg_idxs = np.random.choice(n_neg, size=n_neg_used, replace=False)
+        neg_idxs = self._sample_neg_indices(n_neg_used, n_neg)
         return np.concatenate((-neg_idxs - 1, pos_idxs))
+
+    def _sample_neg_indices(self, n_neg_used, n_neg, annotated_frac=0.7):
+        """Draws ~70% annotated and ~30% random negatives, filling shortfalls from the other pool."""
+        if len(self.nonmerge_sites) == 0 or n_neg_used >= n_neg:
+            return np.random.choice(n_neg, size=n_neg_used, replace=False)
+
+        is_annotated = (self.nonmerge_sites["filename"] != "random").to_numpy()
+        annotated = np.flatnonzero(is_annotated)
+        random_pool = np.concatenate([
+            np.flatnonzero(~is_annotated),
+            np.arange(len(self.nonmerge_sites), n_neg),
+        ])
+
+        n_ann = min(len(annotated), int(round(annotated_frac * n_neg_used)))
+        n_rand = min(len(random_pool), n_neg_used - n_ann)
+        n_ann = min(len(annotated), n_neg_used - n_rand)
+
+        chosen = []
+        if n_ann > 0:
+            chosen.append(np.random.choice(annotated, size=n_ann, replace=False))
+        if n_rand > 0:
+            chosen.append(np.random.choice(random_pool, size=n_rand, replace=False))
+        return np.concatenate(chosen) if chosen else np.empty(0, dtype=np.int64)
 
     def __getattr__(self, name):
         return getattr(self.graph, name)
@@ -598,8 +621,13 @@ class ThreadedDataLoader(DataLoader):
             imgs[i], subgraph, y[i] = future.result()
             subgraphs.append(subgraph)
 
-        imgs = torch.from_numpy(imgs).pin_memory()
-        y = torch.from_numpy(y).pin_memory()
+        # Pinned host memory speeds up the copy to the GPU; CPU-only
+        # training has none to pin for
+        pin = torch.cuda.is_available()
+        imgs = torch.from_numpy(imgs)
+        y = torch.from_numpy(y)
+        if pin:
+            imgs, y = imgs.pin_memory(), y.pin_memory()
         if self.modality == "image":
             return imgs, y
 
