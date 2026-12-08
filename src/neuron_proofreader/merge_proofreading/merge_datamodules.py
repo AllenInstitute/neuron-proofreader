@@ -598,8 +598,13 @@ class ThreadedDataLoader(DataLoader):
             imgs[i], subgraph, y[i] = future.result()
             subgraphs.append(subgraph)
 
-        imgs = torch.from_numpy(imgs).pin_memory()
-        y = torch.from_numpy(y).pin_memory()
+        # Pinned host memory speeds up the copy to the GPU; CPU-only
+        # training has none to pin for
+        pin = torch.cuda.is_available()
+        imgs = torch.from_numpy(imgs)
+        y = torch.from_numpy(y)
+        if pin:
+            imgs, y = imgs.pin_memory(), y.pin_memory()
         if self.modality == "image":
             return imgs, y
 
