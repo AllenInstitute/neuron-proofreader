@@ -21,6 +21,7 @@ class StubGraph(ProposalGraph):
         self.rejected = set()
         self.node_component_id = {1: 0, 2: 1, 3: 2}
         self.reset_proposals()
+        self.graph = self
 
     def has_node(self, i):
         return True
@@ -62,9 +63,8 @@ def test_replaced_proposal_does_not_crash():
     dataset = StubGraph()
     dataset.add_proposal(1, 2)
     config = SimpleNamespace(
-        search_radii=lambda: [5.0],
-        long_range_radius=10.0,
-        long_range_angle=30.0,
+        max_search_radius=10.0,
+        search_schedule=lambda: [(5.0, None), (10.0, 30.0)],
     )
     stage_log = []
     pr = make_proofreader(dataset, stage_log)
