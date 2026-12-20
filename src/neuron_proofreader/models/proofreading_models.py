@@ -265,10 +265,12 @@ class SplitHead(nn.Module):
         torch.Tensor
             Logits of shape (N, 1).
         """
-        x_dict = {
-            "proposal": self.fusion(z),
-            "branch": self.branch_relay.to(z.dtype).expand(n_branches, -1),
-        }
-        for gat in self.gats:
-            x_dict = gat(x_dict, edge_index_dict)
-        return self.output(x_dict["proposal"])
+        with torch.amp.autocast("cuda", enabled=False):
+            z = z.float()
+            x_dict = {
+                "proposal": self.fusion(z),
+                "branch": self.branch_relay.to(z.dtype).expand(n_branches, -1),
+            }
+            for gat in self.gats:
+                x_dict = gat(x_dict, edge_index_dict)
+            return self.output(x_dict["proposal"])

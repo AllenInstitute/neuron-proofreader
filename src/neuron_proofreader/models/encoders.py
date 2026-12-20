@@ -77,8 +77,10 @@ class VisionEncoder(nn.Module):
         torch.Tensor
             Shape (B, embed_dim), always float32.
         """
-        # Run the backbone once
-        img = img.to(next(self.backbone.parameters()).dtype)
+        # Run the backbone once; under CUDA autocast, let Conv3d cast natively
+        # instead of allocating an intermediate fp32 copy of the 3D volume.
+        if not torch.is_autocast_enabled():
+            img = img.to(next(self.backbone.parameters()).dtype)
         stages = self.backbone.encode(img)
 
         # Multi-scale pooling of the backbone stages (center-weighted + max)

@@ -240,42 +240,53 @@ class TensorDict(dict):
     A class for model inputs in a dictionary.
     """
 
-    def to(self, device):
+    def to(self, device, non_blocking=False):
         """
-        Moves dictionary values to the specified GPU device.
+        Moves dictionary values to the specified device.
 
         Parameters
         ----------
-        device : str
-            Name of GPU device to move inputs to.
+        device : str or torch.device
+            Target device to move inputs to.
+        non_blocking : bool, optional
+            If True, performs asynchronous host-to-device copies for pinned
+            tensors. Default is False.
 
         Returns
         -------
         TensorDict
-            Dictionary with values moved to the specified GPU device.
+            Dictionary with values moved to the specified device.
         """
-        return TensorDict({k: self.move(v, device) for k, v in self.items()})
+        return TensorDict(
+            {
+                k: self.move(v, device, non_blocking=non_blocking)
+                for k, v in self.items()
+            }
+        )
 
-    def move(self, v, device):
+    def move(self, v, device, non_blocking=False):
         """
-        Moves the given dictionary value to the speficied GPU device.
+        Moves the given dictionary value to the specified device.
 
         Parameters
         ----------
         v : object
-            Value to be moved to GPU device.
-        device : str
-            Name of GPU device to move value to.
+            Value to be moved to device.
+        device : str or torch.device
+            Target device to move value to.
+        non_blocking : bool, optional
+            If True, performs asynchronous copies when supported. Default is
+            False.
 
         Returns
         -------
         object
-            Value moved to the specified GPU device.
+            Value moved to the specified device.
         """
         if torch.is_tensor(v):
             if v.dtype == torch.float64:
                 v = v.float()
-            return v.to(device, non_blocking=False)
+            return v.to(device, non_blocking=non_blocking)
         elif hasattr(v, "to"):
             v = v.to(device)
             if hasattr(v, "pos") and isinstance(v.pos, torch.Tensor):
@@ -283,11 +294,59 @@ class TensorDict(dict):
                     v.pos = v.pos.float()
             return v
         elif isinstance(v, dict):
-            return {kk: self.move(vv, device) for kk, vv in v.items()}
+            return {
+                kk: self.move(vv, device, non_blocking=non_blocking)
+                for kk, vv in v.items()
+            }
         elif isinstance(v, tuple):
-            return tuple([self.move(vv, device) for vv in v])
+            return tuple(
+                self.move(vv, device, non_blocking=non_blocking) for vv in v
+            )
         else:
             return v
+
+    def pin_memory(self):
+        """Pins CPU tensors while preserving the TensorDict wrapper."""
+        return TensorDict({k: _pin_value(v) for k, v in self.items()})
+
+
+def _pin_value(v):
+    """Recursively pins CPU tensors inside nested dicts and tuples."""
+    if torch.is_tensor(v):
+        return v.pin_memory() if v.device.type == "cpu" else v
+    if isinstance(v, dict):
+        return {kk: _pin_value(vv) for kk, vv in v.items()}
+    if isinstance(v, tuple):
+        return tuple(_pin_value(vv) for vv in v)
+    return v
+
+
+# --- Inference Optimization Helpers ---
+def inference_autocast():
+    """Returns CUDA autocast (bfloat16 when supported, else float16)."""
+    dtype = (
+        torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    )
+    return torch.amp.autocast("cuda", dtype=dtype)
+
+
+def prepare_inference_model(model):
+    """Sets eval mode, cuDNN autotuning, and channels_last_3d on Conv3d."""
+    model.eval()
+    torch.backends.cudnn.benchmark = True
+    for module in model.modules():
+        if isinstance(module, nn.Conv3d):
+            module.to(memory_format=torch.channels_last_3d)
+    return model
+
+
+def to_channels_last_3d(x):
+    """Converts a 5D tensor (or TensorDict['img']) to channels_last_3d."""
+    if torch.is_tensor(x):
+        return x.contiguous(memory_format=torch.channels_last_3d)
+    if isinstance(x, dict) and "img" in x:
+        x["img"] = x["img"].contiguous(memory_format=torch.channels_last_3d)
+    return x
 
 
 # --- Miscellaneous ---

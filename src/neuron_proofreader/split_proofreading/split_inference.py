@@ -134,15 +134,8 @@ class LearnedSplitProofreader:
 
     @staticmethod
     def prepare_model(model):
-        """
-        Puts the model in inference mode with the 3D CNN weights in
-        channels-last layout, which makes its fp16 convolutions about 1.3x
-        faster on tensor cores when the input patches use the same layout.
-        """
-        model.eval()
-        if hasattr(model, "patch_embedding"):
-            model.patch_embedding.to(memory_format=torch.channels_last_3d)
-        return model
+        """Sets eval mode, cuDNN autotuning, and channels_last_3d Conv3d."""
+        return ml_util.prepare_inference_model(model)
 
     def __call__(
         self,
@@ -548,13 +541,12 @@ class LearnedSplitProofreader:
         Dict[Frozenset[int], float]
             Dictionary that maps proposal IDs to model predictions.
         """
-        # Generate predictions
-        with torch.inference_mode():
-            x = data.get_inputs().to(self.device)
-            x["img"] = x["img"].contiguous(
-                memory_format=torch.channels_last_3d
-            )
-            hat_y = torch.sigmoid(self.model(x))
+        # Transfer pinned batch asynchronously and run 3D CNN under CUDA AMP
+        with torch.inference_mode(), ml_util.inference_autocast():
+            x = data.get_inputs().pin_memory()
+            x = x.to(self.device, non_blocking=True)
+            x = ml_util.to_channels_last_3d(x)
+            hat_y = torch.sigmoid(self.model(x).float())
 
         # Reformat predictions
         idx_to_id = data.idxs_proposals.idx_to_id
