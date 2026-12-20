@@ -158,7 +158,7 @@ class MLMergeProofreader(MergeProofreader):
         self.batch_size = batch_size
         self.device = device
         self.model = (
-            ml_util.prepare_inference_model(model, device=device)
+            ml_util.prepare_inference_model(model)
             if model is not None
             else None
         )
@@ -196,13 +196,12 @@ class MLMergeProofreader(MergeProofreader):
     def search(self):
         # Detect merge errors with classification
         t0 = time()
-        use_cuda = ml_util.is_cuda_device(self.device)
-        ml_util.prepare_inference_model(self.model, device=self.device)
+        ml_util.prepare_inference_model(self.model)
         dataloader = DataLoader(
             self.dataset,
             batch_size=self.batch_size,
             collate_fn=self.dataset.collate_fn,
-            pin_memory=use_cuda,
+            pin_memory=True,
         )
         pbar = tqdm(total=self.dataset.estimate_iterations())
         for nodes, x_nodes in dataloader:
@@ -245,11 +244,9 @@ class MLMergeProofreader(MergeProofreader):
         numpy.ndarray
             Predicted merge site likelihoods.
         """
-        use_cuda = ml_util.is_cuda_device(self.device)
-        with torch.inference_mode(), ml_util.inference_autocast(self.device):
-            x = x.to(self.device, non_blocking=use_cuda)
-            if use_cuda:
-                x = ml_util.to_channels_last_3d(x)
+        with torch.inference_mode(), ml_util.inference_autocast():
+            x = x.to(self.device, non_blocking=True)
+            x = ml_util.to_channels_last_3d(x)
             y = sigmoid(self.model(x).float())
             y = y.detach().cpu().numpy()
             return np.squeeze(y, axis=1)

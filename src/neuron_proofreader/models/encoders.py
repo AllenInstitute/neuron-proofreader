@@ -79,7 +79,7 @@ class VisionEncoder(nn.Module):
         """
         # Run the backbone once; under CUDA autocast, let Conv3d cast natively
         # instead of allocating an intermediate fp32 copy of the 3D volume.
-        if not (img.is_cuda and torch.is_autocast_enabled()):
+        if not torch.is_autocast_enabled():
             img = img.to(next(self.backbone.parameters()).dtype)
         stages = self.backbone.encode(img)
 

@@ -9,8 +9,6 @@ models.
 
 """
 
-import contextlib
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -308,27 +306,14 @@ class TensorDict(dict):
             return v
 
     def pin_memory(self):
-        """
-        Pins CPU tensor values in-place so DataLoader(pin_memory=True) keeps
-        the TensorDict wrapper instead of demoting it to a plain dict.
-
-        Returns
-        -------
-        TensorDict
-            New TensorDict with pinned CPU tensors.
-        """
+        """Pins CPU tensors while preserving the TensorDict wrapper."""
         return TensorDict({k: _pin_value(v) for k, v in self.items()})
-
-
-def _pin_cpu_tensor(tensor):
-    """Pins a single CPU tensor into page-locked host memory."""
-    return tensor.pin_memory() if tensor.device.type == "cpu" else tensor
 
 
 def _pin_value(v):
     """Recursively pins CPU tensors inside nested dicts and tuples."""
     if torch.is_tensor(v):
-        return _pin_cpu_tensor(v)
+        return v.pin_memory() if v.device.type == "cpu" else v
     if isinstance(v, dict):
         return {kk: _pin_value(vv) for kk, vv in v.items()}
     if isinstance(v, tuple):
@@ -337,126 +322,30 @@ def _pin_value(v):
 
 
 # --- Inference Optimization Helpers ---
-def is_cuda_device(device):
-    """
-    Checks whether a device specification targets CUDA.
-
-    Parameters
-    ----------
-    device : str or torch.device
-        Device specification.
-
-    Returns
-    -------
-    bool
-        True if the device type is CUDA.
-    """
-    return torch.device(device).type == "cuda"
-
-
-def inference_amp_dtype(device):
-    """
-    Selects the preferred mixed-precision dtype for CUDA inference.
-
-    Parameters
-    ----------
-    device : str or torch.device
-        Target inference device.
-
-    Returns
-    -------
-    torch.dtype or None
-        bfloat16 on Ampere+ GPUs, float16 on older CUDA GPUs, or None on CPU.
-    """
-    if not is_cuda_device(device):
-        return None
-    if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
-        return torch.bfloat16
-    return torch.float16
-
-
-def inference_autocast(device):
-    """
-    Returns an autocast context manager for CUDA inference or a nullcontext
-    on CPU.
-
-    Parameters
-    ----------
-    device : str or torch.device
-        Target inference device.
-
-    Returns
-    -------
-    contextlib.AbstractContextManager
-        Mixed-precision context manager.
-    """
-    dtype = inference_amp_dtype(device)
-    if dtype is None:
-        return contextlib.nullcontext()
+def inference_autocast():
+    """Returns CUDA autocast (bfloat16 when supported, else float16)."""
+    dtype = (
+        torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    )
     return torch.amp.autocast("cuda", dtype=dtype)
 
 
-def prepare_inference_model(model, device="cuda", use_channels_last=None):
-    """
-    Configures a proofreading model for fast inference: sets eval mode,
-    enables cuDNN autotuning on CUDA, and converts all Conv3d weights to
-    channels_last_3d layout.
-
-    Parameters
-    ----------
-    model : torch.nn.Module
-        Model to configure (e.g. CNN3D, MergeModel, SplitModel).
-    device : str or torch.device, optional
-        Target inference device. Default is "cuda".
-    use_channels_last : bool, optional
-        Whether to convert Conv3d layers to channels_last_3d. Defaults to
-        True when targeting CUDA and False on CPU.
-
-    Returns
-    -------
-    torch.nn.Module
-        The configured model.
-    """
-    # Put model in eval mode and enable cuDNN autotuner on CUDA
+def prepare_inference_model(model):
+    """Sets eval mode, cuDNN autotuning, and channels_last_3d on Conv3d."""
     model.eval()
-    cuda = is_cuda_device(device)
-    if cuda:
-        torch.backends.cudnn.benchmark = True
-
-    # Convert every Conv3d layer to channels_last_3d regardless of nesting
-    if use_channels_last is None:
-        use_channels_last = cuda
-    if use_channels_last:
-        for module in model.modules():
-            if isinstance(module, nn.Conv3d):
-                module.to(memory_format=torch.channels_last_3d)
+    torch.backends.cudnn.benchmark = True
+    for module in model.modules():
+        if isinstance(module, nn.Conv3d):
+            module.to(memory_format=torch.channels_last_3d)
     return model
 
 
 def to_channels_last_3d(x):
-    """
-    Converts a 5D image tensor (or the "img" entry of a TensorDict/dict) to
-    channels_last_3d memory format.
-
-    Parameters
-    ----------
-    x : torch.Tensor or dict
-        Model input tensor or batch mapping containing an "img" tensor.
-
-    Returns
-    -------
-    torch.Tensor or dict
-        Input with 5D image tensor in channels_last_3d layout.
-    """
+    """Converts a 5D tensor (or TensorDict['img']) to channels_last_3d."""
     if torch.is_tensor(x):
-        if x.ndim == 5:
-            return x.contiguous(memory_format=torch.channels_last_3d)
-        return x
-    if isinstance(x, dict) and "img" in x and torch.is_tensor(x["img"]):
-        if x["img"].ndim == 5:
-            x["img"] = x["img"].contiguous(
-                memory_format=torch.channels_last_3d
-            )
+        return x.contiguous(memory_format=torch.channels_last_3d)
+    if isinstance(x, dict) and "img" in x:
+        x["img"] = x["img"].contiguous(memory_format=torch.channels_last_3d)
     return x
 
 

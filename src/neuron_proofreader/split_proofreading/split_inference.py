@@ -125,7 +125,7 @@ class LearnedSplitProofreader:
             batch_size=batch_size,
         )
         self.device = device
-        self.model = self.prepare_model(model, device=device)
+        self.model = self.prepare_model(model)
         self.output_dir = output_dir
 
         # Logger
@@ -133,12 +133,9 @@ class LearnedSplitProofreader:
         self.log_handle = log_handle or open(log_path, "a")
 
     @staticmethod
-    def prepare_model(model, device="cuda"):
-        """
-        Configures the model for inference: eval mode, cuDNN autotuning on
-        CUDA, and channels_last_3d layout on all Conv3d weights.
-        """
-        return ml_util.prepare_inference_model(model, device=device)
+    def prepare_model(model):
+        """Sets eval mode, cuDNN autotuning, and channels_last_3d Conv3d."""
+        return ml_util.prepare_inference_model(model)
 
     def __call__(
         self,
@@ -545,14 +542,10 @@ class LearnedSplitProofreader:
             Dictionary that maps proposal IDs to model predictions.
         """
         # Transfer pinned batch asynchronously and run 3D CNN under CUDA AMP
-        use_cuda = ml_util.is_cuda_device(self.device)
-        with torch.inference_mode(), ml_util.inference_autocast(self.device):
-            x = data.get_inputs()
-            if use_cuda:
-                x = x.pin_memory()
-            x = x.to(self.device, non_blocking=use_cuda)
-            if use_cuda:
-                x = ml_util.to_channels_last_3d(x)
+        with torch.inference_mode(), ml_util.inference_autocast():
+            x = data.get_inputs().pin_memory()
+            x = x.to(self.device, non_blocking=True)
+            x = ml_util.to_channels_last_3d(x)
             hat_y = torch.sigmoid(self.model(x).float())
 
         # Reformat predictions
