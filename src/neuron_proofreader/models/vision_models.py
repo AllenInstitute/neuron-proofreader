@@ -534,11 +534,12 @@ class CenterWeightedPool3D(nn.Module):
         else:
             self.register_buffer("log_sigma", init, persistent=False)
 
-    def _dist_sq(self, shape, device, dtype):
+    def _dist_sq(self, shape, device):
+        """Returns cached float32 squared radial distances for a 3D grid."""
         key = (shape, device)
         if key not in self._dist_cache:
             coords = [
-                torch.linspace(-1, 1, s, device=device, dtype=dtype)
+                torch.linspace(-1, 1, s, device=device, dtype=torch.float32)
                 for s in shape
             ]
             grid = torch.stack(torch.meshgrid(*coords, indexing="ij"), dim=0)
@@ -546,12 +547,13 @@ class CenterWeightedPool3D(nn.Module):
         return self._dist_cache[key]
 
     def forward(self, x):
+        """Applies center-weighted global pooling in float32 for AMP safety."""
         b, c, d, h, w = x.shape
-        dist_sq = self._dist_sq((d, h, w), x.device, x.dtype)
-        sigma = self.log_sigma.exp().clamp(min=1e-3)
+        dist_sq = self._dist_sq((d, h, w), x.device)
+        sigma = self.log_sigma.float().exp().clamp(min=1e-3)
         weights = torch.exp(-dist_sq / (2 * sigma**2))
         weights = (weights / weights.sum()).view(1, 1, d, h, w)
-        return (x * weights).sum(dim=(2, 3, 4))
+        return (x.float() * weights).sum(dim=(2, 3, 4)).to(x.dtype)
 
 
 # --- Vision Transformers ---

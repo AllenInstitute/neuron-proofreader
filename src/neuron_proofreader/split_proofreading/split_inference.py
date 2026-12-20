@@ -125,7 +125,7 @@ class LearnedSplitProofreader:
             batch_size=batch_size,
         )
         self.device = device
-        self.model = self.prepare_model(model)
+        self.model = self.prepare_model(model, device=device)
         self.output_dir = output_dir
 
         # Logger
@@ -133,16 +133,12 @@ class LearnedSplitProofreader:
         self.log_handle = log_handle or open(log_path, "a")
 
     @staticmethod
-    def prepare_model(model):
+    def prepare_model(model, device="cuda"):
         """
-        Puts the model in inference mode with the 3D CNN weights in
-        channels-last layout, which makes its fp16 convolutions about 1.3x
-        faster on tensor cores when the input patches use the same layout.
+        Configures the model for inference: eval mode, cuDNN autotuning on
+        CUDA, and channels_last_3d layout on all Conv3d weights.
         """
-        model.eval()
-        if hasattr(model, "patch_embedding"):
-            model.patch_embedding.to(memory_format=torch.channels_last_3d)
-        return model
+        return ml_util.prepare_inference_model(model, device=device)
 
     def __call__(
         self,
@@ -548,13 +544,16 @@ class LearnedSplitProofreader:
         Dict[Frozenset[int], float]
             Dictionary that maps proposal IDs to model predictions.
         """
-        # Generate predictions
-        with torch.inference_mode():
-            x = data.get_inputs().to(self.device)
-            x["img"] = x["img"].contiguous(
-                memory_format=torch.channels_last_3d
-            )
-            hat_y = torch.sigmoid(self.model(x))
+        # Transfer pinned batch asynchronously and run 3D CNN under CUDA AMP
+        use_cuda = ml_util.is_cuda_device(self.device)
+        with torch.inference_mode(), ml_util.inference_autocast(self.device):
+            x = data.get_inputs()
+            if use_cuda:
+                x = x.pin_memory()
+            x = x.to(self.device, non_blocking=use_cuda)
+            if use_cuda:
+                x = ml_util.to_channels_last_3d(x)
+            hat_y = torch.sigmoid(self.model(x).float())
 
         # Reformat predictions
         idx_to_id = data.idxs_proposals.idx_to_id

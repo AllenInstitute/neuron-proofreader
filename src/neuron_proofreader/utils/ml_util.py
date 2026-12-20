@@ -9,6 +9,8 @@ models.
 
 """
 
+import contextlib
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -240,42 +242,53 @@ class TensorDict(dict):
     A class for model inputs in a dictionary.
     """
 
-    def to(self, device):
+    def to(self, device, non_blocking=False):
         """
-        Moves dictionary values to the specified GPU device.
+        Moves dictionary values to the specified device.
 
         Parameters
         ----------
-        device : str
-            Name of GPU device to move inputs to.
+        device : str or torch.device
+            Target device to move inputs to.
+        non_blocking : bool, optional
+            If True, performs asynchronous host-to-device copies for pinned
+            tensors. Default is False.
 
         Returns
         -------
         TensorDict
-            Dictionary with values moved to the specified GPU device.
+            Dictionary with values moved to the specified device.
         """
-        return TensorDict({k: self.move(v, device) for k, v in self.items()})
+        return TensorDict(
+            {
+                k: self.move(v, device, non_blocking=non_blocking)
+                for k, v in self.items()
+            }
+        )
 
-    def move(self, v, device):
+    def move(self, v, device, non_blocking=False):
         """
-        Moves the given dictionary value to the speficied GPU device.
+        Moves the given dictionary value to the specified device.
 
         Parameters
         ----------
         v : object
-            Value to be moved to GPU device.
-        device : str
-            Name of GPU device to move value to.
+            Value to be moved to device.
+        device : str or torch.device
+            Target device to move value to.
+        non_blocking : bool, optional
+            If True, performs asynchronous copies when supported. Default is
+            False.
 
         Returns
         -------
         object
-            Value moved to the specified GPU device.
+            Value moved to the specified device.
         """
         if torch.is_tensor(v):
             if v.dtype == torch.float64:
                 v = v.float()
-            return v.to(device, non_blocking=False)
+            return v.to(device, non_blocking=non_blocking)
         elif hasattr(v, "to"):
             v = v.to(device)
             if hasattr(v, "pos") and isinstance(v.pos, torch.Tensor):
@@ -283,11 +296,168 @@ class TensorDict(dict):
                     v.pos = v.pos.float()
             return v
         elif isinstance(v, dict):
-            return {kk: self.move(vv, device) for kk, vv in v.items()}
+            return {
+                kk: self.move(vv, device, non_blocking=non_blocking)
+                for kk, vv in v.items()
+            }
         elif isinstance(v, tuple):
-            return tuple([self.move(vv, device) for vv in v])
+            return tuple(
+                self.move(vv, device, non_blocking=non_blocking) for vv in v
+            )
         else:
             return v
+
+    def pin_memory(self):
+        """
+        Pins CPU tensor values in-place so DataLoader(pin_memory=True) keeps
+        the TensorDict wrapper instead of demoting it to a plain dict.
+
+        Returns
+        -------
+        TensorDict
+            New TensorDict with pinned CPU tensors.
+        """
+        return TensorDict({k: _pin_value(v) for k, v in self.items()})
+
+
+def _pin_cpu_tensor(tensor):
+    """Pins a single CPU tensor into page-locked host memory."""
+    return tensor.pin_memory() if tensor.device.type == "cpu" else tensor
+
+
+def _pin_value(v):
+    """Recursively pins CPU tensors inside nested dicts and tuples."""
+    if torch.is_tensor(v):
+        return _pin_cpu_tensor(v)
+    if isinstance(v, dict):
+        return {kk: _pin_value(vv) for kk, vv in v.items()}
+    if isinstance(v, tuple):
+        return tuple(_pin_value(vv) for vv in v)
+    return v
+
+
+# --- Inference Optimization Helpers ---
+def is_cuda_device(device):
+    """
+    Checks whether a device specification targets CUDA.
+
+    Parameters
+    ----------
+    device : str or torch.device
+        Device specification.
+
+    Returns
+    -------
+    bool
+        True if the device type is CUDA.
+    """
+    return torch.device(device).type == "cuda"
+
+
+def inference_amp_dtype(device):
+    """
+    Selects the preferred mixed-precision dtype for CUDA inference.
+
+    Parameters
+    ----------
+    device : str or torch.device
+        Target inference device.
+
+    Returns
+    -------
+    torch.dtype or None
+        bfloat16 on Ampere+ GPUs, float16 on older CUDA GPUs, or None on CPU.
+    """
+    if not is_cuda_device(device):
+        return None
+    if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
+def inference_autocast(device):
+    """
+    Returns an autocast context manager for CUDA inference or a nullcontext
+    on CPU.
+
+    Parameters
+    ----------
+    device : str or torch.device
+        Target inference device.
+
+    Returns
+    -------
+    contextlib.AbstractContextManager
+        Mixed-precision context manager.
+    """
+    dtype = inference_amp_dtype(device)
+    if dtype is None:
+        return contextlib.nullcontext()
+    return torch.amp.autocast("cuda", dtype=dtype)
+
+
+def prepare_inference_model(model, device="cuda", use_channels_last=None):
+    """
+    Configures a proofreading model for fast inference: sets eval mode,
+    enables cuDNN autotuning on CUDA, and converts all Conv3d weights to
+    channels_last_3d layout.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Model to configure (e.g. CNN3D, MergeModel, SplitModel).
+    device : str or torch.device, optional
+        Target inference device. Default is "cuda".
+    use_channels_last : bool, optional
+        Whether to convert Conv3d layers to channels_last_3d. Defaults to
+        True when targeting CUDA and False on CPU.
+
+    Returns
+    -------
+    torch.nn.Module
+        The configured model.
+    """
+    # Put model in eval mode and enable cuDNN autotuner on CUDA
+    model.eval()
+    cuda = is_cuda_device(device)
+    if cuda:
+        torch.backends.cudnn.benchmark = True
+
+    # Convert every Conv3d layer to channels_last_3d regardless of nesting
+    if use_channels_last is None:
+        use_channels_last = cuda
+    if use_channels_last:
+        for module in model.modules():
+            if isinstance(module, nn.Conv3d):
+                module.to(memory_format=torch.channels_last_3d)
+    return model
+
+
+def to_channels_last_3d(x):
+    """
+    Converts a 5D image tensor (or the "img" entry of a TensorDict/dict) to
+    channels_last_3d memory format.
+
+    Parameters
+    ----------
+    x : torch.Tensor or dict
+        Model input tensor or batch mapping containing an "img" tensor.
+
+    Returns
+    -------
+    torch.Tensor or dict
+        Input with 5D image tensor in channels_last_3d layout.
+    """
+    if torch.is_tensor(x):
+        if x.ndim == 5:
+            return x.contiguous(memory_format=torch.channels_last_3d)
+        return x
+    if isinstance(x, dict) and "img" in x and torch.is_tensor(x["img"]):
+        if x["img"].ndim == 5:
+            x["img"] = x["img"].contiguous(
+                memory_format=torch.channels_last_3d
+            )
+    return x
 
 
 # --- Miscellaneous ---
