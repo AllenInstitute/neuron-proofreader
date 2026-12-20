@@ -11,9 +11,9 @@ image segmentation.
 
 from abc import ABC, abstractmethod
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from queue import Queue
-from threading import Thread
+from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, Queue
+from threading import Event, Thread
 from torch.utils.data import IterableDataset
 
 import numpy as np
@@ -29,10 +29,27 @@ from neuron_proofreader.utils.graph_util import subgraph_to_tree_sample
 from neuron_proofreader.utils.ml_util import TensorDict
 
 
+def _morton_codes(voxels):
+    """Computes 3D Morton (Z-order) codes for integer (N, 3) voxel coords."""
+    c = np.asarray(voxels, dtype=np.int64).reshape(-1, 3)
+    if c.min() < 0:
+        c = c - c.min(axis=0)
+    c = np.clip(c, 0, 0x1FFFFF).astype(np.uint64)
+    for shift, mask in (
+        (32, 0x1F00000000FFFF),
+        (16, 0x1F0000FF0000FF),
+        (8, 0x100F00F00F00F00F),
+        (4, 0x10C30C30C30C30C3),
+        (2, 0x1249249249249249),
+    ):
+        c = (c | (c << np.uint64(shift))) & np.uint64(mask)
+    return (c[:, 0] << np.uint64(2)) | (c[:, 1] << np.uint64(1)) | c[:, 2]
+
+
 def multimodal_collate(batch):
     """
     Collate a batch of (node, img_patch, tree_sample) tuples produced by
-    get_patch_and_subgraph.
+    SearchDataset.
 
     Returns
     -------
@@ -48,6 +65,7 @@ def multimodal_collate(batch):
 # --- Datasets ---
 class SearchDataset(IterableDataset, ABC):
 
+    max_workers = 6
     search_mode = None
     patch_loader_cls = None
     default_step_size = None
@@ -71,61 +89,98 @@ class SearchDataset(IterableDataset, ABC):
         self.min_size = min_search_size
         self.patch_loader = self.patch_loader_cls(graph, img_config)
         self.patch_shape = img_config.patch_shape
-        self.prefetch = prefetch
+        self.prefetch = max(1, prefetch)
         self.step_size = step_size or self.default_step_size
         self.subgraph_radius = subgraph_radius
-
-        # Input getter
-        if modality != "image":
-            self.get_input = self.get_patch_and_subgraph
-        else:
-            self.get_input = self.get_patch
         self.collate_fn = multimodal_collate if modality != "image" else None
 
-        # Same as ProposalFeatureExtractor: patches are resized with torch
-        # ops from "prefetch" Python threads, and each would otherwise spin
-        # up its own intra-op pool. That oversubscription saturated all
-        # cores at ~22 patches/s; one thread per op gives ~52/s.
+        # Same as ProposalPatchExtractor: cap intra-op torch threads to 1
+        # so "max_workers" Python threads do not oversubscribe CPU cores.
         torch.set_num_threads(1)
 
     # --- Core routines ---
     def __iter__(self):
-        patch_queue = Queue(maxsize=self.prefetch)
+        """Streams Morton-ordered sites with async reads and CPU workers."""
+        out_queue = Queue(maxsize=self.prefetch)
+        events = Queue()
+        stop = Event()
         sentinel = object()
+        Thread(
+            target=self._run_producer,
+            args=(out_queue, events, stop, sentinel),
+            daemon=True,
+        ).start()
+        try:
+            while (item := out_queue.get()) is not sentinel:
+                if isinstance(item, Exception):
+                    raise item
+                yield from item
+        finally:
+            stop.set()
+            events.put(("stop",))
+            try:
+                out_queue.get_nowait()
+            except Empty:
+                pass
 
-        def producer():
-            sites = self._all_sites()
-            with ThreadPoolExecutor(max_workers=self.prefetch) as executor:
-                futures = set()
-
-                def fill():
-                    while len(futures) < self.prefetch:
-                        try:
-                            site = next(sites)
-                            futures.add(
-                                executor.submit(self.patch_loader, site)
-                            )
-                        except StopIteration:
-                            break
-
-                fill()
-                while futures:
-                    done, _ = wait(futures, return_when=FIRST_COMPLETED)
-                    for f in done:
-                        futures.remove(f)
-                        patch_queue.put(f.result())
-
-                    fill()
-
-            patch_queue.put(sentinel)
-
-        Thread(target=producer, daemon=True).start()
-        while True:
-            item = patch_queue.get()
-            if item is sentinel:
+    def _issue_reads(self, sites, events, in_flight):
+        """Issues non-blocking TensorStore reads up to self.prefetch."""
+        while in_flight < self.prefetch:
+            site = next(sites, None)
+            if site is None:
                 break
+            read = self.patch_loader.read_async(site)
+            in_flight += 1
+            read[0].add_done_callback(
+                lambda _f, s=site, r=read: events.put(("read", s, r))
+            )
+        return in_flight
 
-            yield from self.get_input(*item)
+    def _run_producer(self, out_queue, events, stop, sentinel):
+        """Overlaps async cloud reads with a bounded CPU worker pool."""
+        try:
+            sites = iter(self._ordered_sites())
+            n_workers = min(self.max_workers, self.prefetch)
+            with ThreadPoolExecutor(max_workers=n_workers) as executor:
+                in_flight = self._issue_reads(sites, events, 0)
+                while in_flight > 0 and not stop.is_set():
+                    kind, *payload = events.get()
+                    if kind == "stop":
+                        break
+                    if kind == "read":
+                        fut = executor.submit(self.extract_site, *payload)
+                        fut.add_done_callback(
+                            lambda f: events.put(("done", f))
+                        )
+                    else:
+                        out_queue.put(payload[0].result())
+                        in_flight -= 1
+                        if not stop.is_set():
+                            in_flight = self._issue_reads(
+                                sites, events, in_flight
+                            )
+        except Exception as e:
+            if not stop.is_set():
+                out_queue.put(e)
+        finally:
+            if not stop.is_set():
+                out_queue.put(sentinel)
+
+    def _site_node(self, site):
+        """Returns the representative node ID used to locate a site."""
+        return site
+
+    def _ordered_sites(self):
+        """Collects sites and sorts them in 3D Morton voxel order."""
+        sites = list(self._all_sites())
+        if len(sites) <= 1:
+            return sites
+        rep = [self._site_node(s) for s in sites]
+        voxels = (self.graph.node_xyz[rep] / self.graph.anisotropy).astype(
+            np.int64
+        )[:, ::-1]
+        order = np.argsort(_morton_codes(voxels), kind="stable")
+        return [sites[i] for i in order]
 
     def _all_sites(self):
         visited_ids = set()
@@ -143,10 +198,10 @@ class SearchDataset(IterableDataset, ABC):
         """
         pass
 
-    def get_patch_and_subgraph(self, *args):
-        for node, patch in self.get_patch(*args):
-            subgraph = self.graph.rooted_subgraph(node, self.subgraph_radius)
-            yield node, patch, subgraph_to_tree_sample(subgraph, 0)
+    @abstractmethod
+    def extract_site(self, site, read):
+        """Extracts model inputs for a site on a background worker thread."""
+        pass
 
     # --- Helpers ---
     def __getattr__(self, name):
@@ -272,12 +327,25 @@ class DenseSearchDataset(SearchDataset):
         if nodes:
             yield np.array(nodes, dtype=int)
 
-    def get_patch(self, nodes, img, offset):
+    def _site_node(self, site):
+        """Returns the center node of a dense node batch."""
+        return int(site[len(site) // 2])
+
+    def extract_site(self, nodes, read):
+        """Crops patches (and TreeSamples if multimodal) for a node batch."""
+        nodes, img, offset = self.patch_loader(nodes, read=read)
         img = torch.from_numpy(img).float()
         voxels = np.array([self.node_voxel(i) for i in nodes], dtype=int)
+        items = []
         for node, center in zip(nodes, voxels - offset):
             s = img_util.get_slices(center, self.patch_shape)
-            yield node, img[(slice(0, 2), *s)]
+            patch = img[(slice(0, 2), *s)].clone()
+            if self.modality != "image":
+                sub = self.graph.rooted_subgraph(node, self.subgraph_radius)
+                items.append((node, patch, subgraph_to_tree_sample(sub, 0)))
+            else:
+                items.append((node, patch))
+        return items
 
     # --- Helpers ---
     def estimate_iterations(self):
@@ -316,5 +384,12 @@ class SparseSearchDataset(SearchDataset):
                 visited.add(i)
                 yield i
 
-    def get_patch(self, node, img):
-        yield node, torch.from_numpy(img).float()
+    def extract_site(self, node, read):
+        """Loads patch (and TreeSample if multimodal) for a single node."""
+        if self.modality != "image":
+            node, img, tree = self.patch_loader(
+                node, read=read, subgraph_radius=self.subgraph_radius
+            )
+            return [(node, torch.from_numpy(img).float(), tree)]
+        node, img = self.patch_loader(node, read=read)
+        return [(node, torch.from_numpy(img).float())]
