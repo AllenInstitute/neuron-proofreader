@@ -18,6 +18,7 @@ from neuron_proofreader.machine_learning.image_augmentation import (
     ImageTransforms,
 )
 from neuron_proofreader.utils import geometry_util, img_util, io_util
+from neuron_proofreader.utils.graph_util import subgraph_to_tree_sample
 
 
 class TensorStoreImage:
@@ -43,6 +44,7 @@ class TensorStoreImage:
             "cache_pool": {"total_bytes_limit": cache_bytes},
             "data_copy_concurrency": {"limit": 16},
             "gcs_request_concurrency": {"limit": 64},
+            "s3_request_concurrency": {"limit": 64},
         }
     )
 
@@ -226,26 +228,29 @@ class PatchLoader(ABC):
                     visited.add(frozenset({i, j}))
 
     def annotate_fragment(self, mask, subgraph, offset, fill_val=1):
+        shape = mask.shape
         for node1, node2 in subgraph.edge_list():
-            # Get local voxel coordinates
             voxel1 = subgraph.node_local_voxel(node1, offset)
             voxel2 = subgraph.node_local_voxel(node2, offset)
-
-            # Populate mask
+            if any(
+                max(a, b) < 0 or min(a, b) >= s
+                for a, b, s in zip(voxel1, voxel2, shape)
+            ):
+                continue
             voxels = geometry_util.make_digital_line(voxel1, voxel2)
             img_util.annotate_voxels(
                 mask, voxels, self.mask_kernel_size, fill_val=fill_val
             )
 
-    def create_mask(self, center, shape, node):
-        # Initializations
-        offset = img_util.get_offset(center, shape)
-        depth = np.sqrt(2) * np.max(shape) / (2 * self.graph.anisotropy.min())
-        subgraph = self.graph.rooted_subgraph(node, depth)
+    def mask_depth(self, shape):
+        """Returns the BFS radius (in microns) needed to cover a patch."""
+        return np.sqrt(2) * np.max(shape) / (2 * self.graph.anisotropy.min())
 
-        # Annotate mask
+    def create_mask(self, center, shape, node, subgraph=None):
+        offset = img_util.get_offset(center, shape)
+        if subgraph is None:
+            subgraph = self.graph.rooted_subgraph(node, self.mask_depth(shape))
         mask = np.zeros(shape, dtype=np.float32)
-        # self.annotate_foreground(mask, nodes, offset, fill_val=0.5)  TEMP
         self.annotate_fragment(mask, subgraph, offset, fill_val=1)
         return mask
 
@@ -316,22 +321,41 @@ class PatchLoader(ABC):
 class DetectionPatchLoader(PatchLoader):
 
     # --- Implementation of Abstract Inferface ---
-    def __call__(self, node):
-        if self.cache is None:
+    def __call__(self, node, read=None, subgraph_radius=None):
+        """Loads image+mask patch, optionally reusing subgraph for tree."""
+        if read is not None:
+            future, center, shape = read
+            img = self.finish_read(future, center, shape)
+        elif self.cache is None:
             center, shape = self.compute_patch_specs(node)
             img = self.read_image(center, shape)
         else:
             center, shape, img = self.read_cached_image(node)
-        mask = self.create_mask(center, shape, node)
+
+        subgraph = None
+        if subgraph_radius is not None:
+            depth = self.mask_depth(shape)
+            subgraph = self.graph.rooted_subgraph(
+                node, max(depth, subgraph_radius)
+            )
+        mask = self.create_mask(center, shape, node, subgraph=subgraph)
 
         if self.fov_merge is not None:
             img = img_util.resize(img, self.patch_shape)
             mask = img_util.resize_nearest(mask, self.patch_shape)
-
         patches = self.stack(img, mask)
         if self.transform:
             patches = self.transform(patches)
-        return node, patches
+        if subgraph_radius is None:
+            return node, patches
+        if subgraph_radius < depth:
+            subgraph = subgraph.rooted_subgraph(0, subgraph_radius)
+        return node, patches, subgraph_to_tree_sample(subgraph, 0)
+
+    def read_async(self, node):
+        """Starts an asynchronous image read for the patch around node."""
+        center, shape = self.compute_patch_specs(node)
+        return self.img.read_async(center, shape), center, shape
 
     def compute_patch_specs(self, node):
         voxel = self.graph.node_voxel(node)
@@ -388,15 +412,22 @@ class DetectionPatchLoader(PatchLoader):
 
 class DetectionBatchLoader(PatchLoader):
 
-    def __call__(self, nodes):
-        # Compute patch info
-        center, shape = self.compute_patch_specs(nodes)
+    def __call__(self, nodes, read=None):
+        """Loads the image+mask crop covering a spatial batch of nodes."""
+        if read is not None:
+            future, center, shape = read
+            img = self.finish_read(future, center, shape)
+        else:
+            center, shape = self.compute_patch_specs(nodes)
+            img = self.read_image(center, shape)
         offset = center - shape // 2
-
-        # Load patches
-        img = self.read_image(center, shape)
         mask = self.create_mask(center, shape, nodes[len(nodes) // 2])
         return nodes, self.stack(img, mask), offset
+
+    def read_async(self, nodes):
+        """Starts an asynchronous image read for the batch bounding box."""
+        center, shape = self.compute_patch_specs(nodes)
+        return self.img.read_async(center, shape), center, shape
 
     def compute_patch_specs(self, nodes):
         # Compute bounding box
