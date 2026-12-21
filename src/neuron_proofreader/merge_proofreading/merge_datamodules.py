@@ -200,46 +200,65 @@ class BrainDataset:
     def get_example(self, idx, modality="image_graph", graph_transform=None):
         """Loads only inputs needed for modality, building TreeSample here."""
         node, label = self.get_site(idx)
+
+        # Image only
         if modality == "image":
             _, patches = self.patch_loader(node)
             return patches, None, label
 
-        cacheable = self.random_nonmerge_site_prob == 0 and (
+        # Graph only
+        if modality == "graph":
+            return None, self._load_tree(node, graph_transform), label
+
+        # Multimodal (image + graph)
+        patches, tree = self._load_multimodal(node, graph_transform)
+        return patches, tree, label
+
+    def _can_cache_tree(self, graph_transform):
+        """Returns True when fixed sites allow reusing unaugmented trees."""
+        return self.random_nonmerge_site_prob == 0 and (
             graph_transform is None
             or isinstance(graph_transform, TreeSampleTransforms)
         )
-        if modality == "graph":
-            tree = self._get_tree_sample(node, graph_transform, cacheable)
-            return None, tree, label
 
-        if cacheable and node in self._tree_cache:
-            _, patches = self.patch_loader(node)
-            tree = self._tree_cache[node]
-        else:
-            gt = None if cacheable else graph_transform
-            _, patches, tree = self.patch_loader(
-                node, subgraph_radius=self.subgraph_depth, graph_transform=gt
-            )
-            if cacheable:
+    def _load_tree(self, node, graph_transform):
+        """Extracts a TreeSample for node, caching fixed sites when safe."""
+        # Fast path: reuse cached TreeSample
+        if self._can_cache_tree(graph_transform):
+            tree = self._tree_cache.get(node)
+            if tree is None:
+                subgraph = self.rooted_subgraph(node, self.subgraph_depth)
+                tree = subgraph_to_tree_sample(subgraph, 0)
                 self._tree_cache[node] = tree
-        if cacheable and graph_transform is not None:
-            tree = graph_transform(tree)
-        return patches, tree, label
-
-    def _get_tree_sample(self, node, graph_transform, cacheable):
-        """Extracts (and caches when fixed) a TreeSample for node."""
-        if cacheable and node in self._tree_cache:
-            tree = self._tree_cache[node]
             return graph_transform(tree) if graph_transform else tree
+
+        # Extract and augment subgraph on the fly
         subgraph = self.rooted_subgraph(node, self.subgraph_depth)
-        if not cacheable and graph_transform is not None:
+        if graph_transform is not None:
             subgraph.node_xyz = graph_transform(subgraph.node_xyz)
-        tree = subgraph_to_tree_sample(subgraph, 0)
-        if cacheable:
-            self._tree_cache[node] = tree
-            if graph_transform is not None:
-                tree = graph_transform(tree)
-        return tree
+        return subgraph_to_tree_sample(subgraph, 0)
+
+    def _load_multimodal(self, node, graph_transform):
+        """Loads image patch and TreeSample without redundant graph BFS."""
+        # Fast path: reuse cached TreeSample when fixed
+        if self._can_cache_tree(graph_transform):
+            if node in self._tree_cache:
+                _, patches = self.patch_loader(node)
+                tree = self._tree_cache[node]
+            else:
+                _, patches, tree = self.patch_loader(
+                    node, subgraph_radius=self.subgraph_depth
+                )
+                self._tree_cache[node] = tree
+            return patches, graph_transform(tree) if graph_transform else tree
+
+        # Single subgraph pass shared between mask and TreeSample
+        _, patches, tree = self.patch_loader(
+            node,
+            subgraph_radius=self.subgraph_depth,
+            graph_transform=graph_transform,
+        )
+        return patches, tree
 
     def get_site(self, idx):
         if idx >= 0:
@@ -680,6 +699,7 @@ class ThreadedDataLoader(DataLoader):
                 yield self.assemble_batch(futures)
 
     def assemble_batch(self, futures):
+        # Collect worker outputs into pre-allocated buffers
         n = len(futures)
         y = self._y_buf[:n]
         imgs = None if self._x_buf is None else self._x_buf[:n]
@@ -691,22 +711,23 @@ class ThreadedDataLoader(DataLoader):
             if tree is not None:
                 tree_samples.append(tree)
 
-        # Pinned host memory speeds up the copy to the GPU; CPU-only
-        # training has none to pin for
-        pin = torch.cuda.is_available()
-        y = torch.from_numpy(y)
-        if pin:
-            y = y.pin_memory()
-        if imgs is None:
+        # Convert labels and pin on CUDA for async host-to-device transfer
+        y = self._to_tensor(y)
+        if self.modality == "graph":
             return tree_samples, y
 
-        imgs = torch.from_numpy(imgs)
-        if pin:
-            imgs = imgs.pin_memory()
+        # Convert image batch and pack multimodal output
+        imgs = self._to_tensor(imgs)
         if self.modality == "image":
             return imgs, y
         batch = ml_util.TensorDict({"img": imgs, "tree_sample": tree_samples})
         return batch, y
+
+    @staticmethod
+    def _to_tensor(arr):
+        """Converts a NumPy batch buffer to a tensor, pinned on CUDA."""
+        tensor = torch.from_numpy(arr)
+        return tensor.pin_memory() if torch.cuda.is_available() else tensor
 
     # --- Helpers ---
     def create_batch_iter(self):
