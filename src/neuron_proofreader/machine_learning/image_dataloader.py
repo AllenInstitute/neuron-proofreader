@@ -228,19 +228,34 @@ class PatchLoader(ABC):
                     visited.add(frozenset({i, j}))
 
     def annotate_fragment(self, mask, subgraph, offset, fill_val=1):
-        shape = mask.shape
-        for node1, node2 in subgraph.edge_list():
-            voxel1 = subgraph.node_local_voxel(node1, offset)
-            voxel2 = subgraph.node_local_voxel(node2, offset)
-            if any(
-                max(a, b) < 0 or min(a, b) >= s
-                for a, b, s in zip(voxel1, voxel2, shape)
-            ):
-                continue
-            voxels = geometry_util.make_digital_line(voxel1, voxel2)
-            img_util.annotate_voxels(
-                mask, voxels, self.mask_kernel_size, fill_val=fill_val
-            )
+        """Draws all subgraph edges onto mask in one vectorized pass."""
+        edges = subgraph.edge_list()
+        if not edges:
+            return
+
+        # Convert subgraph nodes to local patch voxels once
+        voxels = subgraph.nodes_local_voxels(
+            np.arange(subgraph.num_nodes()), offset
+        )
+        edge_arr = np.asarray(edges, dtype=int)
+        p1s, p2s = voxels[edge_arr[:, 0]], voxels[edge_arr[:, 1]]
+
+        # Keep only edges whose bounding box intersects the patch
+        shape = np.asarray(mask.shape)
+        in_box = np.all(
+            (np.maximum(p1s, p2s) >= 0) & (np.minimum(p1s, p2s) < shape),
+            axis=1,
+        )
+        if not np.any(in_box):
+            return
+
+        # Rasterize visible edges in one vectorized call
+        line_voxels = geometry_util.make_digital_lines(
+            p1s[in_box], p2s[in_box]
+        )
+        img_util.annotate_voxels(
+            mask, line_voxels, self.mask_kernel_size, fill_val=fill_val
+        )
 
     def mask_depth(self, shape):
         """Returns the BFS radius (in microns) needed to cover a patch."""

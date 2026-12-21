@@ -10,6 +10,7 @@ proposal/branch adjacency into a heterogeneous graph for the GNN.
 
 """
 
+from collections import defaultdict
 from concurrent.futures import as_completed, ThreadPoolExecutor
 from torch_geometric.data import HeteroData
 
@@ -19,10 +20,7 @@ from scipy.interpolate import splev, splprep
 
 from arborist.data.datasets import build_tree_sample
 from arborist.skeleton_graph import SkeletonGraph
-from arborist.utils.graph_utils import (
-    edges_to_line_graph,
-    topological_decomposition,
-)
+from arborist.utils.graph_utils import topological_decomposition
 from neuron_proofreader.machine_learning.image_dataloader import (
     ProposalPatchLoader,
 )
@@ -137,18 +135,27 @@ class ProposalPatchExtractor:
         Gets the voxels (in patch coordinates) of the branch containing the
         given node, clipped to the patch.
         """
-        queue = [(node, self.graph.node_local_voxel(node, offset))]
+        # Traverse branch edges inside the patch
+        start_voxel = self.graph.node_local_voxel(node, offset)
+        queue = [(node, start_voxel)]
         visited = {node}
-        voxels = list()
+        p1s, p2s = [], []
         while queue:
             i, voxel_i = queue.pop()
-            voxels.append(voxel_i)
             for j in self.graph.neighbors(i):
+                if j in visited:
+                    continue
                 voxel_j = self.graph.node_local_voxel(j, offset)
-                if j not in visited and img_util.is_contained(voxel_j, shape):
+                if img_util.is_contained(voxel_j, shape):
+                    p1s.append(voxel_i)
+                    p2s.append(voxel_j)
                     queue.append((j, voxel_j))
                     visited.add(j)
-        return geometry_util.make_voxels_connected(voxels)
+
+        # Rasterize branch edges in one vectorized call
+        if not p1s:
+            return np.empty((0, 3), dtype=int)
+        return geometry_util.make_digital_lines(p1s, p2s)
 
 
 # --- Tree samples ---
@@ -504,11 +511,23 @@ class HeteroGraphData(HeteroData):
         Adjacency list of the line graph induced by the given edges, i.e.
         pairs of edges that share a vertex, in both directions.
         """
+        # Group edge indices by shared skeleton endpoint
+        node_to_edges = defaultdict(list)
+        for edge in edges:
+            key = frozenset(edge)
+            idx = index_mapping.id_to_idx[key]
+            for node in key:
+                node_to_edges[node].append(idx)
+
+        # Emit both directed edges for every pair sharing a vertex
         edge_index = []
-        for e1, e2 in edges_to_line_graph(edges).edges:
-            v1 = index_mapping.id_to_idx[frozenset(e1)]
-            v2 = index_mapping.id_to_idx[frozenset(e2)]
-            edge_index.extend([[v1, v2], [v2, v1]])
+        for incident in node_to_edges.values():
+            for i in range(len(incident)):
+                v1 = incident[i]
+                for j in range(i + 1, len(incident)):
+                    v2 = incident[j]
+                    edge_index.append([v1, v2])
+                    edge_index.append([v2, v1])
         return edge_index
 
     def set_edge_index(self, edge_index, edge_type):
