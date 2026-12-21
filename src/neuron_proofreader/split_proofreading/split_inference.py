@@ -23,7 +23,7 @@ Code that executes the full split correction pipeline.
 
 """
 
-from scipy.spatial import KDTree
+import heapq
 from time import time
 from tqdm import tqdm
 
@@ -274,7 +274,7 @@ class LearnedSplitProofreader:
                 remaining = set(self.dataset.list_proposals())
                 preds = {p: v for p, v in preds.items() if p in remaining}
                 stale = remaining - preds.keys()
-                stale |= self.proposals_within(accepted, remaining, reach)
+                stale |= self.affected_proposals(accepted, reach)
 
                 # Update acceptance threshold
                 if cur_threshold <= pass_min_threshold:
@@ -436,19 +436,50 @@ class LearnedSplitProofreader:
         )
         return max(depth, padding) + max_length
 
-    def proposals_within(self, accepted, proposals, radius):
+    def affected_proposals(self, accepted, radius):
         """
-        Returns the proposals with an endpoint within "radius" of the
-        midpoint of any accepted proposal.
+        Returns remaining proposals within "radius" microns along the skeleton
+        graph of any accepted merge, plus competing proposals sharing an
+        endpoint with them.
         """
-        if not accepted or not proposals:
+        if not accepted:
             return set()
-        kdtree = KDTree([self.dataset.proposal_midpoint(p) for p in accepted])
-        proposals = list(proposals)
-        xyz = np.array([self.dataset.node_xyz[i] for p in proposals for i in p])
-        hits = kdtree.query_ball_point(xyz, radius, return_length=True) > 0
-        hits = hits.reshape(len(proposals), 2).any(axis=1)
-        return {p for p, hit in zip(proposals, hits) if hit}
+
+        # Seed shortest-path search at every merged endpoint
+        graph = self.dataset
+        best_dist = {}
+        for u, v in accepted:
+            best_dist[u] = 0.0
+            best_dist[v] = 0.0
+        heap = [(0.0, node) for node in best_dist]
+        heapq.heapify(heap)
+
+        # Walk outward along skeleton edges and collect reached proposals
+        stale = self._traverse_affected(graph, heap, best_dist, radius)
+
+        # Include competing proposals sharing an endpoint for GAT context
+        endpoints = {node for p in stale for node in p}
+        for node in endpoints:
+            for nb in graph.node_proposals.get(node, ()):
+                stale.add(frozenset({node, nb}))
+        return stale
+
+    @staticmethod
+    def _traverse_affected(graph, heap, best_dist, radius):
+        """Collects proposals incident to nodes within radius of heap seeds."""
+        stale = set()
+        while heap:
+            dist_u, u = heapq.heappop(heap)
+            if dist_u > best_dist[u]:
+                continue
+            for nb in graph.node_proposals.get(u, ()):
+                stale.add(frozenset({u, nb}))
+            for v in graph.neighbors(u):
+                dist_v = dist_u + graph.dist(u, v)
+                if dist_v < radius and dist_v < best_dist.get(v, radius):
+                    best_dist[v] = dist_v
+                    heapq.heappush(heap, (dist_v, v))
+        return stale
 
     def merge_proposals(self, preds, threshold, only_leaf2leaf=False):
         """
