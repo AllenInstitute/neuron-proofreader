@@ -9,6 +9,7 @@ extracts the model inputs for each batch on a background thread.
 
 """
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from queue import Queue
 from threading import Thread
 from torch.utils.data import IterableDataset
@@ -94,21 +95,42 @@ class ArboristSplitDataset(IterableDataset):
         is processed, so the cloud latency of a batch is hidden behind the
         CPU work of the previous one.
         """
-        sampler = SubgraphSampler(
-            self.graph,
-            max_proposals=self.batch_size,
-            proposals=self._proposal_subset,
+        sampler = iter(
+            SubgraphSampler(
+                self.graph,
+                max_proposals=self.batch_size,
+                proposals=self._proposal_subset,
+            )
         )
-        sampler = iter(sampler)
         subgraph = next(sampler, None)
         reads = self.issue_reads(subgraph)
-        while subgraph is not None:
-            next_subgraph = next(sampler, None)
-            next_reads = self.issue_reads(next_subgraph)
-            patches = self.patch_extractor(subgraph, reads)
-            trees = {p: self.tree_extractor(self.graph, p) for p in subgraph.proposals}
-            yield HeteroGraphData(subgraph, patches, trees)
-            subgraph, reads = next_subgraph, next_reads
+        with ThreadPoolExecutor(
+            max_workers=self.patch_extractor.max_workers
+        ) as executor:
+            while subgraph is not None:
+                next_subgraph = next(sampler, None)
+                next_reads = self.issue_reads(next_subgraph)
+                patches, trees = self._extract_batch(reads, executor)
+                yield HeteroGraphData(subgraph, patches, trees)
+                subgraph, reads = next_subgraph, next_reads
+
+    def _extract_batch(self, reads, executor):
+        """Extracts patches and TreeSamples in parallel across proposals."""
+        pending = {
+            executor.submit(self._extract_proposal, p, read): p
+            for p, read in reads.items()
+        }
+        patches, trees = {}, {}
+        for fut in as_completed(pending):
+            p = pending[fut]
+            patches[p], trees[p] = fut.result()
+        return patches, trees
+
+    def _extract_proposal(self, proposal, read):
+        """Extracts a proposal's TreeSample while its image read completes."""
+        tree = self.tree_extractor(self.graph, proposal)
+        patch = self.patch_extractor.extract(proposal, read)
+        return patch, tree
 
     def issue_reads(self, subgraph):
         if subgraph is None:
