@@ -41,7 +41,7 @@ from neuron_proofreader.machine_learning.image_dataloader import (
 )
 from neuron_proofreader.machine_learning.patch_cache import PatchCache
 from neuron_proofreader.fragments_graph import FragmentsGraph
-from arborist.data.augmentation import GraphTransforms
+from arborist.data.augmentation import TreeSampleTransforms
 from arborist.utils.swc_loading import Reader
 from neuron_proofreader.utils import io_util, ml_util, util
 from neuron_proofreader.utils.graph_util import subgraph_to_tree_sample
@@ -103,6 +103,7 @@ class BrainDataset:
         self.ignore_fragments = set()
         self._branching_nodes = None
         self._all_nodes = None
+        self._tree_cache = {}
         self.merge_sites_kdtree = None
         if cache is not None and cache.has_sites():
             sites = cache.load_sites()
@@ -195,6 +196,69 @@ class BrainDataset:
         subgraph = self.rooted_subgraph(node, self.subgraph_depth)
         _, patches = self.patch_loader(node)
         return patches, subgraph, label
+
+    def get_example(self, idx, modality="image_graph", graph_transform=None):
+        """Loads only inputs needed for modality, building TreeSample here."""
+        node, label = self.get_site(idx)
+
+        # Image only
+        if modality == "image":
+            _, patches = self.patch_loader(node)
+            return patches, None, label
+
+        # Graph only
+        if modality == "graph":
+            return None, self._load_tree(node, graph_transform), label
+
+        # Multimodal (image + graph)
+        patches, tree = self._load_multimodal(node, graph_transform)
+        return patches, tree, label
+
+    def _can_cache_tree(self, graph_transform):
+        """Returns True when fixed sites allow reusing unaugmented trees."""
+        return self.random_nonmerge_site_prob == 0 and (
+            graph_transform is None
+            or isinstance(graph_transform, TreeSampleTransforms)
+        )
+
+    def _load_tree(self, node, graph_transform):
+        """Extracts a TreeSample for node, caching fixed sites when safe."""
+        # Fast path: reuse cached TreeSample
+        if self._can_cache_tree(graph_transform):
+            tree = self._tree_cache.get(node)
+            if tree is None:
+                subgraph = self.rooted_subgraph(node, self.subgraph_depth)
+                tree = subgraph_to_tree_sample(subgraph, 0)
+                self._tree_cache[node] = tree
+            return graph_transform(tree) if graph_transform else tree
+
+        # Extract and augment subgraph on the fly
+        subgraph = self.rooted_subgraph(node, self.subgraph_depth)
+        if graph_transform is not None:
+            subgraph.node_xyz = graph_transform(subgraph.node_xyz)
+        return subgraph_to_tree_sample(subgraph, 0)
+
+    def _load_multimodal(self, node, graph_transform):
+        """Loads image patch and TreeSample without redundant graph BFS."""
+        # Fast path: reuse cached TreeSample when fixed
+        if self._can_cache_tree(graph_transform):
+            if node in self._tree_cache:
+                _, patches = self.patch_loader(node)
+                tree = self._tree_cache[node]
+            else:
+                _, patches, tree = self.patch_loader(
+                    node, subgraph_radius=self.subgraph_depth
+                )
+                self._tree_cache[node] = tree
+            return patches, graph_transform(tree) if graph_transform else tree
+
+        # Single subgraph pass shared between mask and TreeSample
+        _, patches, tree = self.patch_loader(
+            node,
+            subgraph_radius=self.subgraph_depth,
+            graph_transform=graph_transform,
+        )
+        return patches, tree
 
     def get_site(self, idx):
         if idx >= 0:
@@ -520,6 +584,13 @@ class BrainDatasetCollection(Dataset):
         b_idx, local_idx = self._index_table[idx]
         return self.datasets[b_idx][local_idx]
 
+    def get_example(self, idx, modality="image_graph", graph_transform=None):
+        """Routes an index to the owning brain's get_example."""
+        b_idx, local_idx = self._index_table[idx]
+        return self.datasets[b_idx].get_example(
+            local_idx, modality=modality, graph_transform=graph_transform
+        )
+
     def __repr__(self):
         return (
             f"BrainDatasetCollection("
@@ -542,6 +613,7 @@ class BrainDatasetCollection(Dataset):
 # --- DataLoader ---
 class ThreadedDataLoader(DataLoader):
 
+    max_workers = 6
     _VALID_MODALITIES = {"image", "graph", "image_graph"}
 
     def __init__(
@@ -569,26 +641,39 @@ class ThreadedDataLoader(DataLoader):
         self.modality = modality
         self.shuffle = shuffle
         self.prefetch = prefetch
-        self.img_shape = (2,) + dataset.datasets[0].patch_loader.patch_shape
+
+        # Cap intra-op torch threads so worker threads doing F.interpolate
+        # resizing do not oversubscribe CPU cores.
+        torch.set_num_threads(1)
 
         # Pre-allocated buffers (reused each batch to avoid repeated malloc)
-        self._x_buf = np.empty(
-            (batch_size,) + self.img_shape, dtype=np.float32
-        )
+        if modality != "graph":
+            patch_shape = dataset.datasets[0].patch_loader.patch_shape
+            self.img_shape = (2,) + patch_shape
+            self._x_buf = np.empty(
+                (batch_size,) + self.img_shape, dtype=np.float32
+            )
+        else:
+            self.img_shape = None
+            self._x_buf = None
         self._y_buf = np.empty((batch_size, 1), dtype=np.float32)
 
     def __iter__(self):
         # Subroutines
         def submit_batch(executor, batch_idxs):
             return [
-                executor.submit(self.dataset.__getitem__, idx)
+                executor.submit(
+                    self.dataset.get_example,
+                    idx,
+                    self.modality,
+                    self.graph_transform,
+                )
                 for idx in batch_idxs
             ]
 
         # Main
-        with ThreadPoolExecutor(
-            max_workers=min(32, self.prefetch)
-        ) as executor:
+        n_workers = min(self.max_workers, max(1, self.prefetch))
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
             # Start prefetching
             batch_iter = self.create_batch_iter()
             pending_batches = deque()
@@ -614,33 +699,35 @@ class ThreadedDataLoader(DataLoader):
                 yield self.assemble_batch(futures)
 
     def assemble_batch(self, futures):
-        imgs = self._x_buf[:len(futures)]
-        y = self._y_buf[:len(futures)]
-        subgraphs = list()
+        # Collect worker outputs into pre-allocated buffers
+        n = len(futures)
+        y = self._y_buf[:n]
+        imgs = None if self._x_buf is None else self._x_buf[:n]
+        tree_samples = []
         for i, future in enumerate(futures):
-            imgs[i], subgraph, y[i] = future.result()
-            subgraphs.append(subgraph)
+            patch, tree, y[i] = future.result()
+            if imgs is not None:
+                imgs[i] = patch
+            if tree is not None:
+                tree_samples.append(tree)
 
-        # Pinned host memory speeds up the copy to the GPU; CPU-only
-        # training has none to pin for
-        pin = torch.cuda.is_available()
-        imgs = torch.from_numpy(imgs)
-        y = torch.from_numpy(y)
-        if pin:
-            imgs, y = imgs.pin_memory(), y.pin_memory()
-        if self.modality == "image":
-            return imgs, y
-
-        if self.graph_transform is not None:
-            for subgraph in subgraphs:
-                subgraph.node_xyz = self.graph_transform(subgraph.node_xyz)
-
-        # rooted_subgraph always remaps the root to node 0
-        tree_samples = [subgraph_to_tree_sample(g, 0) for g in subgraphs]
+        # Convert labels and pin on CUDA for async host-to-device transfer
+        y = self._to_tensor(y)
         if self.modality == "graph":
             return tree_samples, y
+
+        # Convert image batch and pack multimodal output
+        imgs = self._to_tensor(imgs)
+        if self.modality == "image":
+            return imgs, y
         batch = ml_util.TensorDict({"img": imgs, "tree_sample": tree_samples})
         return batch, y
+
+    @staticmethod
+    def _to_tensor(arr):
+        """Converts a NumPy batch buffer to a tensor, pinned on CUDA."""
+        tensor = torch.from_numpy(arr)
+        return tensor.pin_memory() if torch.cuda.is_available() else tensor
 
     # --- Helpers ---
     def create_batch_iter(self):
