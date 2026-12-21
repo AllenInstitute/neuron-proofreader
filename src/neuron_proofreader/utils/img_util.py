@@ -8,6 +8,7 @@ Helper routines for reading and processing images.
 
 """
 
+from functools import lru_cache
 from matplotlib.colors import ListedColormap
 
 import json
@@ -155,6 +156,14 @@ def plot_segmentation_mips(segmentation):
 
 
 # --- Helpers ---
+@lru_cache(maxsize=None)
+def _kernel_offsets(kernel_size):
+    """Returns cached (1, k**3, 3) voxel offsets for a cubic fill kernel."""
+    offsets = np.arange(kernel_size, dtype=np.int64) - kernel_size // 2
+    grid = np.stack(np.meshgrid(offsets, offsets, offsets, indexing="ij"), -1)
+    return grid.reshape(1, -1, 3)
+
+
 def annotate_voxels(img, voxels, kernel_size=3, fill_val=1):
     """
     Annotates voxel coordinates in a 3D image by filling a patch around each
@@ -187,9 +196,7 @@ def annotate_voxels(img, voxels, kernel_size=3, fill_val=1):
 
     # Fill kernel around every voxel in one vectorized assignment. The kernel
     # spans [c - k//2, c - k//2 + k), matching get_slices.
-    offsets = np.arange(kernel_size) - kernel_size // 2
-    grid = np.stack(np.meshgrid(offsets, offsets, offsets, indexing="ij"), -1)
-    idx = (voxels[:, None, :] + grid.reshape(1, -1, 3)).reshape(-1, 3)
+    idx = (voxels[:, None, :] + _kernel_offsets(kernel_size)).reshape(-1, 3)
     img[idx[:, 0], idx[:, 1], idx[:, 2]] = fill_val
 
 

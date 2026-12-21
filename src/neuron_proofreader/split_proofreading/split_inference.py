@@ -369,6 +369,7 @@ class LearnedSplitProofreader:
         t0 = time()
         n_proposals = self.dataset.n_proposals()
         n_accepts = 0
+        proposals = [p for p in self.dataset.sorted_proposals() if p in preds]
 
         # Progressive merging
         new_threshold = 0.99
@@ -376,7 +377,10 @@ class LearnedSplitProofreader:
             # Update graph
             cur_threshold = new_threshold
             n_accepts += self.merge_proposals(
-                preds, cur_threshold, only_leaf2leaf=only_leaf2leaf
+                preds,
+                cur_threshold,
+                only_leaf2leaf=only_leaf2leaf,
+                proposals=proposals,
             )
 
             # Update threshold
@@ -481,7 +485,9 @@ class LearnedSplitProofreader:
                     heapq.heappush(heap, (dist_v, v))
         return stale
 
-    def merge_proposals(self, preds, threshold, only_leaf2leaf=False):
+    def merge_proposals(
+        self, preds, threshold, only_leaf2leaf=False, proposals=None
+    ):
         """
         Merges proposals with model prediction above threshold and does
         not create a loop.
@@ -489,17 +495,26 @@ class LearnedSplitProofreader:
         Parameters
         ----------
         preds : Dict[Frozenset[int], float]
-            Dictionary that maps proposals to the model prediction.
+            Dictionary that maps proposals to model predictions.
         threshold : float
             Threshold used to determine which proposals to accept based on
             model prediction.
         only_leaf2leaf : bool, optional
             Indication of whether to only merge leaf2leaf proposals. Default
             is False.
+        proposals : Iterable[Frozenset[int]], optional
+            Pre-sorted proposals to iterate over. Defaults to sorting live
+            proposals by length.
         """
         n_accepts = 0
-        proposals = [p for p in self.dataset.sorted_proposals() if p in preds]
+        if proposals is None:
+            proposals = [
+                p for p in self.dataset.sorted_proposals() if p in preds
+            ]
         for proposal in proposals:
+            if proposal not in preds:
+                continue
+
             # Check for leaf2leaf condition
             is_leaf2leaf = self.dataset.is_leaf2leaf(proposal)
             if only_leaf2leaf and not is_leaf2leaf:
@@ -511,7 +526,10 @@ class LearnedSplitProofreader:
 
             # Check if proposal creates a loop
             i, j = proposal
-            if self.dataset.node_component_id[i] != self.dataset.node_component_id[j]:
+            if (
+                self.dataset.node_component_id[i]
+                != self.dataset.node_component_id[j]
+            ):
                 self.dataset.merge_proposal(proposal)
                 n_accepts += 1
             del preds[proposal]
