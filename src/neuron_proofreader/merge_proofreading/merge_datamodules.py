@@ -41,7 +41,7 @@ from neuron_proofreader.machine_learning.image_dataloader import (
 )
 from neuron_proofreader.machine_learning.patch_cache import PatchCache
 from neuron_proofreader.fragments_graph import FragmentsGraph
-from arborist.data.augmentation import GraphTransforms
+from arborist.data.augmentation import TreeSampleTransforms
 from arborist.utils.swc_loading import Reader
 from neuron_proofreader.utils import io_util, ml_util, util
 from neuron_proofreader.utils.graph_util import subgraph_to_tree_sample
@@ -103,6 +103,7 @@ class BrainDataset:
         self.ignore_fragments = set()
         self._branching_nodes = None
         self._all_nodes = None
+        self._tree_cache = {}
         self.merge_sites_kdtree = None
         if cache is not None and cache.has_sites():
             sites = cache.load_sites()
@@ -195,6 +196,50 @@ class BrainDataset:
         subgraph = self.rooted_subgraph(node, self.subgraph_depth)
         _, patches = self.patch_loader(node)
         return patches, subgraph, label
+
+    def get_example(self, idx, modality="image_graph", graph_transform=None):
+        """Loads only inputs needed for modality, building TreeSample here."""
+        node, label = self.get_site(idx)
+        if modality == "image":
+            _, patches = self.patch_loader(node)
+            return patches, None, label
+
+        cacheable = self.random_nonmerge_site_prob == 0 and (
+            graph_transform is None
+            or isinstance(graph_transform, TreeSampleTransforms)
+        )
+        if modality == "graph":
+            tree = self._get_tree_sample(node, graph_transform, cacheable)
+            return None, tree, label
+
+        if cacheable and node in self._tree_cache:
+            _, patches = self.patch_loader(node)
+            tree = self._tree_cache[node]
+        else:
+            gt = None if cacheable else graph_transform
+            _, patches, tree = self.patch_loader(
+                node, subgraph_radius=self.subgraph_depth, graph_transform=gt
+            )
+            if cacheable:
+                self._tree_cache[node] = tree
+        if cacheable and graph_transform is not None:
+            tree = graph_transform(tree)
+        return patches, tree, label
+
+    def _get_tree_sample(self, node, graph_transform, cacheable):
+        """Extracts (and caches when fixed) a TreeSample for node."""
+        if cacheable and node in self._tree_cache:
+            tree = self._tree_cache[node]
+            return graph_transform(tree) if graph_transform else tree
+        subgraph = self.rooted_subgraph(node, self.subgraph_depth)
+        if not cacheable and graph_transform is not None:
+            subgraph.node_xyz = graph_transform(subgraph.node_xyz)
+        tree = subgraph_to_tree_sample(subgraph, 0)
+        if cacheable:
+            self._tree_cache[node] = tree
+            if graph_transform is not None:
+                tree = graph_transform(tree)
+        return tree
 
     def get_site(self, idx):
         if idx >= 0:
@@ -520,6 +565,13 @@ class BrainDatasetCollection(Dataset):
         b_idx, local_idx = self._index_table[idx]
         return self.datasets[b_idx][local_idx]
 
+    def get_example(self, idx, modality="image_graph", graph_transform=None):
+        """Routes an index to the owning brain's get_example."""
+        b_idx, local_idx = self._index_table[idx]
+        return self.datasets[b_idx].get_example(
+            local_idx, modality=modality, graph_transform=graph_transform
+        )
+
     def __repr__(self):
         return (
             f"BrainDatasetCollection("
@@ -542,6 +594,7 @@ class BrainDatasetCollection(Dataset):
 # --- DataLoader ---
 class ThreadedDataLoader(DataLoader):
 
+    max_workers = 6
     _VALID_MODALITIES = {"image", "graph", "image_graph"}
 
     def __init__(
@@ -569,26 +622,39 @@ class ThreadedDataLoader(DataLoader):
         self.modality = modality
         self.shuffle = shuffle
         self.prefetch = prefetch
-        self.img_shape = (2,) + dataset.datasets[0].patch_loader.patch_shape
+
+        # Cap intra-op torch threads so worker threads doing F.interpolate
+        # resizing do not oversubscribe CPU cores.
+        torch.set_num_threads(1)
 
         # Pre-allocated buffers (reused each batch to avoid repeated malloc)
-        self._x_buf = np.empty(
-            (batch_size,) + self.img_shape, dtype=np.float32
-        )
+        if modality != "graph":
+            patch_shape = dataset.datasets[0].patch_loader.patch_shape
+            self.img_shape = (2,) + patch_shape
+            self._x_buf = np.empty(
+                (batch_size,) + self.img_shape, dtype=np.float32
+            )
+        else:
+            self.img_shape = None
+            self._x_buf = None
         self._y_buf = np.empty((batch_size, 1), dtype=np.float32)
 
     def __iter__(self):
         # Subroutines
         def submit_batch(executor, batch_idxs):
             return [
-                executor.submit(self.dataset.__getitem__, idx)
+                executor.submit(
+                    self.dataset.get_example,
+                    idx,
+                    self.modality,
+                    self.graph_transform,
+                )
                 for idx in batch_idxs
             ]
 
         # Main
-        with ThreadPoolExecutor(
-            max_workers=min(32, self.prefetch)
-        ) as executor:
+        n_workers = min(self.max_workers, max(1, self.prefetch))
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
             # Start prefetching
             batch_iter = self.create_batch_iter()
             pending_batches = deque()
@@ -614,31 +680,31 @@ class ThreadedDataLoader(DataLoader):
                 yield self.assemble_batch(futures)
 
     def assemble_batch(self, futures):
-        imgs = self._x_buf[:len(futures)]
-        y = self._y_buf[:len(futures)]
-        subgraphs = list()
+        n = len(futures)
+        y = self._y_buf[:n]
+        imgs = None if self._x_buf is None else self._x_buf[:n]
+        tree_samples = []
         for i, future in enumerate(futures):
-            imgs[i], subgraph, y[i] = future.result()
-            subgraphs.append(subgraph)
+            patch, tree, y[i] = future.result()
+            if imgs is not None:
+                imgs[i] = patch
+            if tree is not None:
+                tree_samples.append(tree)
 
         # Pinned host memory speeds up the copy to the GPU; CPU-only
         # training has none to pin for
         pin = torch.cuda.is_available()
-        imgs = torch.from_numpy(imgs)
         y = torch.from_numpy(y)
         if pin:
-            imgs, y = imgs.pin_memory(), y.pin_memory()
+            y = y.pin_memory()
+        if imgs is None:
+            return tree_samples, y
+
+        imgs = torch.from_numpy(imgs)
+        if pin:
+            imgs = imgs.pin_memory()
         if self.modality == "image":
             return imgs, y
-
-        if self.graph_transform is not None:
-            for subgraph in subgraphs:
-                subgraph.node_xyz = self.graph_transform(subgraph.node_xyz)
-
-        # rooted_subgraph always remaps the root to node 0
-        tree_samples = [subgraph_to_tree_sample(g, 0) for g in subgraphs]
-        if self.modality == "graph":
-            return tree_samples, y
         batch = ml_util.TensorDict({"img": imgs, "tree_sample": tree_samples})
         return batch, y
 

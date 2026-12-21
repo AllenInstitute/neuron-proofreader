@@ -321,7 +321,9 @@ class PatchLoader(ABC):
 class DetectionPatchLoader(PatchLoader):
 
     # --- Implementation of Abstract Inferface ---
-    def __call__(self, node, read=None, subgraph_radius=None):
+    def __call__(
+        self, node, read=None, subgraph_radius=None, graph_transform=None
+    ):
         """Loads image+mask patch, optionally reusing subgraph for tree."""
         if read is not None:
             future, center, shape = read
@@ -350,6 +352,8 @@ class DetectionPatchLoader(PatchLoader):
             return node, patches
         if subgraph_radius < depth:
             subgraph = subgraph.rooted_subgraph(0, subgraph_radius)
+        if graph_transform is not None:
+            subgraph.node_xyz = graph_transform(subgraph.node_xyz)
         return node, patches, subgraph_to_tree_sample(subgraph, 0)
 
     def read_async(self, node):
