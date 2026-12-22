@@ -4,7 +4,7 @@ Created on Tue Jan 13 15:00:00 2026
 @author: Anna Grim
 @email: anna.grim@alleninstitute.org
 
-Code for parallelizing reading image patches from the cloud.
+Parallel reads of local and cloud image patches.
 
 """
 
@@ -57,24 +57,29 @@ class TensorStoreImage:
         img_path : str
             Path to image.
         """
-        # Load image
-        bucket_name, inner_path = io_util.parse_cloud_path(img_path)
+        # Open a local Zarr array or the configured cloud volume.
         self.img_path = img_path
-        self.img = ts.open(
-            {
+        cloud = io_util.is_s3_path(img_path) or io_util.is_gcs_path(img_path)
+        if cloud:
+            bucket, path = io_util.parse_cloud_path(img_path)
+            spec = {
                 "driver": img_util.get_driver(img_path),
                 "kvstore": {
                     "driver": img_util.get_storage_driver(img_path),
-                    "bucket": bucket_name,
-                    "path": inner_path,
+                    "bucket": bucket,
+                    "path": path,
                 },
                 "recheck_cached_data": "open",
-            },
-            context=self.context,
-        ).result()
+            }
+        else:
+            spec = {
+                "driver": "zarr",
+                "kvstore": {"driver": "file", "path": img_path},
+            }
+        self.img = ts.open(spec, context=self.context, read=True).result()
 
         # Check for Google segmentation
-        if "from_google" in img_path:
+        if cloud and "from_google" in img_path:
             self.img = self.img[ts.d[:].transpose[3, 2, 1, 0]]
 
         # Check dimensions
@@ -285,7 +290,8 @@ class PatchLoader(ABC):
         patch : numpy.ndarray
             Preprocessed image patch.
         """
-        return self.finish_read(self.img.read_async(center, shape), center, shape)
+        future = self.img.read_async(center, shape)
+        return self.finish_read(future, center, shape)
 
     def finish_read(self, future, center, shape):
         """
@@ -298,7 +304,7 @@ class PatchLoader(ABC):
         """
         Clips and percentile-normalizes a raw patch.
         """
-        if np.issubdtype(patch.dtype, np.unsignedinteger) and patch.itemsize <= 2:
+        if patch.dtype.kind == "u" and patch.itemsize <= 2:
             return img_util.normalize_lut(
                 patch, self.brightness_clip, percentiles=self.percentiles
             )
@@ -335,7 +341,14 @@ class PatchLoader(ABC):
 
 class DetectionPatchLoader(PatchLoader):
 
-    # --- Implementation of Abstract Inferface ---
+    def read_raw_patch(self, node, shape):
+        """Return the ZYX center, raw window and mask before preprocessing."""
+        center = self.graph.node_voxel(node)
+        raw = self.img.read(center, shape)
+        mask = self.create_mask(center, shape, node)
+        return center, raw, mask
+
+    # --- Implementation of Abstract Interface ---
     def __call__(
         self, node, read=None, subgraph_radius=None, graph_transform=None
     ):

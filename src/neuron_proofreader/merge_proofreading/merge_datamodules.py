@@ -40,6 +40,7 @@ from neuron_proofreader.machine_learning.image_dataloader import (
     DetectionPatchLoader as PatchLoader,
 )
 from neuron_proofreader.machine_learning.patch_cache import PatchCache
+from neuron_proofreader.merge_proofreading import sampling
 from neuron_proofreader.fragments_graph import FragmentsGraph
 from arborist.data.augmentation import TreeSampleTransforms
 from arborist.utils.swc_loading import Reader
@@ -314,28 +315,47 @@ class BrainDataset:
         else:
             self.nonmerge_sites = pd.DataFrame(new_sites)
 
+    def prepare_nonmerge_sites(self, mode, val_multiplier, cache_multiplier):
+        """Use cached sites or freeze the appropriate pool for this split."""
+        if self.cache is not None and self.cache.has_sites():
+            if mode == "Val":
+                self.trim_nonmerge_sites(val_multiplier)
+            return
+
+        # Validation must sample the same sites on every run.
+        if mode == "Val":
+            self.freeze_nonmerge_sites(val_multiplier, seed=int(self.brain_id))
+        elif self.cache is not None:
+            self.freeze_nonmerge_sites(cache_multiplier)
+        if self.cache is not None:
+            self.cache.save_sites(self.merge_sites, self.nonmerge_sites)
+
     def freeze_nonmerge_sites(self, neg_multiplier, seed=None):
         """
         Replaces per-epoch random negative sampling with a fixed pool of
         "neg_multiplier" nonmerge sites per merge site, so every example
         maps to a site that can be cached.
         """
-        if not self.annotated_only:
-            n_target = neg_multiplier * len(self.merge_sites)
-            n_add = n_target - len(self.nonmerge_sites)
-            if n_add > 0:
-                if seed is None:
-                    self.add_nonmerge_sites(n_add)
-                else:
-                    py_state, np_state = random.getstate(), np.random.get_state()
-                    random.seed(seed)
-                    np.random.seed(seed)
-                    try:
-                        self.add_nonmerge_sites(n_add)
-                    finally:
-                        random.setstate(py_state)
-                        np.random.set_state(np_state)
         self.random_nonmerge_site_prob = 0
+        n_add = neg_multiplier * len(self.merge_sites) - len(
+            self.nonmerge_sites
+        )
+        if self.annotated_only or n_add <= 0:
+            return
+        if seed is None:
+            self.add_nonmerge_sites(n_add)
+            return
+
+        # Keep the fixed pool independent of the training RNG streams.
+        py_state = random.getstate()
+        np_state = np.random.get_state()
+        try:
+            random.seed(seed)
+            np.random.seed(seed)
+            self.add_nonmerge_sites(n_add)
+        finally:
+            random.setstate(py_state)
+            np.random.set_state(np_state)
 
     def trim_nonmerge_sites(self, neg_multiplier):
         """
@@ -417,39 +437,31 @@ class BrainDataset:
     def _list_indices(self):
         n_pos, n_neg_used, n_neg = self._class_sizes()
 
-        # Apply per-brain cap: subsample both classes proportionally each epoch
-        n_pos_used = n_pos
-        if self.max_brain_examples is not None and n_pos + n_neg_used > self.max_brain_examples:
-            scale = self.max_brain_examples / (n_pos + n_neg_used)
-            n_pos_used = max(1, int(n_pos * scale))
-            n_neg_used = self.max_brain_examples - n_pos_used
+        n_pos_used, n_neg_used = sampling.cap_class_counts(
+            n_pos, n_neg_used, self.max_brain_examples
+        )
 
         pos_idxs = np.random.choice(n_pos, size=n_pos_used, replace=False)
         neg_idxs = self._sample_neg_indices(n_neg_used, n_neg)
         return np.concatenate((-neg_idxs - 1, pos_idxs))
 
     def _sample_neg_indices(self, n_neg_used, n_neg, annotated_frac=0.7):
-        """Draws ~70% annotated and ~30% random negatives, filling shortfalls from the other pool."""
+        """Sample from annotated sites and additional random candidates."""
         if len(self.nonmerge_sites) == 0 or n_neg_used >= n_neg:
             return np.random.choice(n_neg, size=n_neg_used, replace=False)
 
         is_annotated = (self.nonmerge_sites["filename"] != "random").to_numpy()
         annotated = np.flatnonzero(is_annotated)
-        random_pool = np.concatenate([
-            np.flatnonzero(~is_annotated),
-            np.arange(len(self.nonmerge_sites), n_neg),
-        ])
+        random_pool = np.concatenate(
+            [
+                np.flatnonzero(~is_annotated),
+                np.arange(len(self.nonmerge_sites), n_neg),
+            ]
+        )
 
-        n_ann = min(len(annotated), int(round(annotated_frac * n_neg_used)))
-        n_rand = min(len(random_pool), n_neg_used - n_ann)
-        n_ann = min(len(annotated), n_neg_used - n_rand)
-
-        chosen = []
-        if n_ann > 0:
-            chosen.append(np.random.choice(annotated, size=n_ann, replace=False))
-        if n_rand > 0:
-            chosen.append(np.random.choice(random_pool, size=n_rand, replace=False))
-        return np.concatenate(chosen) if chosen else np.empty(0, dtype=np.int64)
+        return sampling.sample_negatives(
+            annotated, random_pool, n_neg_used, np.random, annotated_frac
+        )
 
     def __getattr__(self, name):
         return getattr(self.graph, name)
@@ -517,7 +529,10 @@ class BrainDatasetCollection(Dataset):
         """
         rows = list()
         for bd in self.datasets:
-            for label, sites in [("merge", bd.merge_sites), ("nonmerge", bd.nonmerge_sites)]:
+            for label, sites in [
+                ("merge", bd.merge_sites),
+                ("nonmerge", bd.nonmerge_sites),
+            ]:
                 for _, row in sites.iterrows():
                     rows.append(
                         {
@@ -737,12 +752,10 @@ class ThreadedDataLoader(DataLoader):
         if self.shuffle:
             np.random.shuffle(idxs)
 
-        # Form groups
-        batch_idx_groups = [
-            idxs[start : min(start + self.batch_size, len(idxs))]
-            for start in range(0, len(idxs), self.batch_size)
-        ]
-        return iter(batch_idx_groups)
+        # Yield the final partial batch without materializing every slice.
+        for start in range(0, len(idxs), self.batch_size):
+            stop = start + self.batch_size
+            yield idxs[start:stop]
 
 
 # --- Sites Loading ---
@@ -774,22 +787,18 @@ def create_dataset_collection(
     # Set parameters based on mode
     print(f"\nLoading {dataset_mode} Dataset...")
     assert dataset_mode in ["Train", "Val"]
-    if dataset_mode == "Train":
-        rebalance_classes = True
-    else:
+    rebalance_classes = dataset_mode == "Train"
+    if not rebalance_classes:
         random_nonmerge_site_prob = 0
-        rebalance_classes = False
+        max_brain_examples = None
 
-    # img_config is None for graph-only datasets
+    # Graph-only training needs neither image locations nor transforms.
     if img_config is not None:
-        if dataset_mode == "Train":
+        img_prefixes = io_util.read_json(img_prefixes_path)
+        if rebalance_classes:
             img_config.set_train_mode()
         else:
             img_config.set_val_mode()
-
-    # Load image prefixes
-    bucket, root_prefix = io_util.parse_cloud_path(sites_root_path)
-    img_prefixes = io_util.read_json(img_prefixes_path)
 
     # Iterate over brains
     datasets = list()
@@ -807,7 +816,9 @@ def create_dataset_collection(
         print(f"   \nBrain ID [{i}/{len(brain_ids)}]: {brain_id}")
         cache = None
         if cache_dir is not None:
-            cache = PatchCache(cache_dir, brain_id, PatchLoader.max_voxel_shift)
+            cache = PatchCache(
+                cache_dir, brain_id, PatchLoader.max_voxel_shift
+            )
         dataset = BrainDataset(
             brain_id,
             sites_path,
@@ -816,23 +827,16 @@ def create_dataset_collection(
             class_ratios=class_ratios,
             graph_config=graph_config,
             img_config=img_config,
-            max_brain_examples=max_brain_examples if rebalance_classes else None,
+            max_brain_examples=max_brain_examples,
             subgraph_depth=subgraph_depth,
             random_nonmerge_site_prob=random_nonmerge_site_prob,
             rebalance_classes=rebalance_classes,
             cache=cache,
         )
 
-        # Fix the nonmerge pool unless it was restored from the cache
-        if cache is None or not cache.has_sites():
-            if dataset_mode == "Val":
-                dataset.freeze_nonmerge_sites(val_neg_multiplier, seed=int(brain_id))
-            elif cache is not None:
-                dataset.freeze_nonmerge_sites(cache_neg_multiplier)
-            if cache is not None:
-                cache.save_sites(dataset.merge_sites, dataset.nonmerge_sites)
-        elif dataset_mode == "Val":
-            dataset.trim_nonmerge_sites(val_neg_multiplier)
+        dataset.prepare_nonmerge_sites(
+            dataset_mode, val_neg_multiplier, cache_neg_multiplier
+        )
         print(dataset)
 
         # Add dataset to collection

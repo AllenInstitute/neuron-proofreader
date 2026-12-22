@@ -36,7 +36,26 @@ The split correction proofreading pipeline consists of three main steps:
 
 ## Merge Proofreading
 
-In progress...
+To prepare raw ZYX microscopy windows and matching skeleton masks for an
+adaptive-asinh model, use `PatchTransform` from
+[`machine_learning/patch_transforms.py`](src/neuron_proofreader/machine_learning/patch_transforms.py).
+The same transform works on cached arrays and live patches:
+
+```python
+import numpy as np
+from neuron_proofreader.machine_learning.patch_transforms import PatchTransform
+
+# loader is a DetectionPatchLoader backed by local, S3 or GCS image data.
+center, raw, mask = loader.read_raw_patch(node, (106, 106, 106))
+transform = PatchTransform((96, 96, 96))
+eval_patch = transform(raw, mask)
+train_patch = transform(raw, mask, rng=np.random.default_rng(42))
+```
+
+The transform applies one spatial view to both channels, then estimates
+background from positive image intensities only. `AdaptiveAsinh` also works
+on a raw image without a mask. Existing percentile-based loaders keep their
+original normalization and augmentation; do not normalize a patch twice.
 
 ## Installation
 To use the software, in the root directory, run
