@@ -79,7 +79,6 @@ class ProposalGraph(FragmentsGraph):
         self.accepts = set()
         self.gt_accepts = set()
         self.gt_path = gt_path
-        self.merged_ids = set()
         self.n_merges_blocked = 0
         self.n_proposals_blocked = 0
         self.rejected = set()
@@ -145,7 +144,9 @@ class ProposalGraph(FragmentsGraph):
         generator = ProposalGenerator(self, **kwargs)
         return self.run_proposal_generator(generator, search_radius)
 
-    def generate_long_range_proposals(self, search_radius, max_angle, **kwargs):
+    def generate_long_range_proposals(
+        self, search_radius, max_angle, **kwargs
+    ):
         """
         Generates long-range proposals from straight leaves to candidates
         within a tangent cone, see ConeProposalGenerator.
@@ -180,12 +181,16 @@ class ProposalGraph(FragmentsGraph):
         if self.gt_path:
             gt_graph = FragmentsGraph(anisotropy=self.anisotropy)
             gt_graph.load(self.gt_path)
-            self.gt_accepts, on_gt_ids = groundtruth_generation.run(gt_graph, self)
+            self.gt_accepts, on_gt_ids = groundtruth_generation.run(
+                gt_graph, self
+            )
             unlabeled = set()
             for p in self.proposals:
                 i, j = tuple(p)
-                if (self.node_component_id[i] not in on_gt_ids
-                        or self.node_component_id[j] not in on_gt_ids):
+                if (
+                    self.node_component_id[i] not in on_gt_ids
+                    or self.node_component_id[j] not in on_gt_ids
+                ):
                     unlabeled.add(p)
             for p in unlabeled:
                 i, j = tuple(p)
@@ -348,38 +353,6 @@ class ProposalGraph(FragmentsGraph):
 
     def proposal_midpoint(self, proposal):
         return self.midpoint(*proposal)
-
-    # --- Helpers ---
-    def is_soma(self, i):
-        """
-        Check whether a node belongs to a component containing a soma.
-
-        Parameters
-        ----------
-        i : str
-            Node ID.
-
-        Returns
-        -------
-        bool
-            True if the node belongs to a connected component with a soma;
-            False otherwise.
-        """
-        return self.node_component_id[i] in self.soma_component_ids
-
-    def update_component_ids(self, component_id, root):
-        """
-        Updates the component_id of all nodes connected to "root".
-
-        Parameters
-        ----------
-        component_id : str
-            Connected component id.
-        root : int
-            Node ID
-        """
-        nodes = list(rx.node_connected_component(self, root))
-        self.node_component_id[nodes] = component_id
 
 
 # --- Computation Graph ---
