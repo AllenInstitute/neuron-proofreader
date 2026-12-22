@@ -110,9 +110,8 @@ class MergeProofreader(ABC):
 
 class MLMergeProofreader(MergeProofreader):
     """
-    ML-based merge proofreader. Runs inference over a pre-built dataset, then
-    applies graph-aware NMS and spatial averaging to consolidate detections.
-    All search-strategy details are encapsulated in the dataset.
+    Runs merge inference and consolidates detections by spatial averaging.
+    Graph NMS runs first when degree-2 nodes can be candidates.
     """
 
     step_name = "learned_merge_correction"
@@ -210,10 +209,15 @@ class MLMergeProofreader(MergeProofreader):
             pbar.update(len(nodes))
         pbar.close()
 
-        # Filter merge errors with NMS
+        # Sparse search leaves degree-2 nodes at zero, so NMS cannot
+        # suppress any candidates above a positive threshold.
         merge_sites = np.where(self.node_preds >= self.threshold)[0]
         likelihoods = self.node_preds[merge_sites]
-        merge_sites = self.apply_graph_nms(merge_sites, likelihoods)
+        if self.dataset.search_mode == "sparse" and self.threshold > 0:
+            # Preserve NMS insertion order for ties in spatial averaging.
+            merge_sites = set(merge_sites[np.argsort(likelihoods)[::-1]])
+        else:
+            merge_sites = self.apply_graph_nms(merge_sites, likelihoods)
 
         # Filter merge errors via spatial averaging
         while True:
