@@ -21,615 +21,237 @@ import json
 import os
 import shutil
 
+from arborist.utils import util as arborist_io
 
-# --- OS Utils ---
-def listdir(path, extension=None):
-    """
-    Lists all files in the directory at "path". If an extension is
-    provided, then only files containing "extension" are returned.
-
-    Parameters
-    ----------
-    path : str
-        Path to directory to be searched.
-    extension : str, optional
-       Extension of file type of interest. The default is None.
-
-    Returns
-    -------
-    filenames : List[str]
-        Filenames in directory with extension "extension" if provided.
-        Otherwise, list of all files in directory.
-    """
-    filenames = [f for f in os.listdir(path) if not f.startswith(".")]
-    if extension:
-        return [f for f in filenames if f.endswith(extension)]
-    else:
-        return filenames
+# Share local and cloud path conventions with the skeleton loader.
+is_gcs_path = arborist_io.is_gcs_path
+is_s3_path = arborist_io.is_s3_path
+listdir = arborist_io.listdir
+parse_cloud_path = arborist_io.parse_cloud_path
+read_zip = arborist_io.read_zip_entry
 
 
-def list_files_in_zip(zip_content):
-    """
-    Lists files in a ZIP archive.
-
-    Parameters
-    ----------
-    zip_content : str
-        Content stored in a ZIP archive in the form of a string of bytes.
-
-    Returns
-    -------
-    List[str]
-        Filenames in ZIP archive.
-    """
-    with ZipFile(BytesIO(zip_content), "r") as zip_file:
-        return zip_file.namelist()
-
-
+# --- Directories ---
 def list_paths(dir_path, extension=""):
-    """
-    Lists all paths within "directory" that end with "extension" if provided.
-
-    Parameters
-    ----------
-    dir_path : str
-        Path to directory to be searched.
-    extension : str, optional
-        If provided, only paths of files with the extension are returned.
-        Default is an empty string.
-
-    Returns
-    -------
-    paths : List[str]
-        List of all paths within "directory".
-    """
+    """List local paths or cloud object URIs matching the extension."""
     if is_gcs_path(dir_path):
-        return list_gcs_paths(dir_path, extension=extension)
-    elif is_s3_path(dir_path):
+        return list_gcs_paths(dir_path, extension)
+    if is_s3_path(dir_path):
         return list_s3_paths(dir_path, extension)
-    else:
-        filenames = listdir(dir_path, extension=extension)
-        return [os.path.join(dir_path, f) for f in filenames]
+    return [os.path.join(dir_path, f) for f in listdir(dir_path, extension)]
 
 
 def list_subdirs(path, keyword=None, return_paths=False):
-    """
-    List of all subdirectories at "path". If "keyword" is provided, then only
-    subdirectories containing "keyword" are contained in list.
-
-    Parameters
-    ----------
-    path : str
-        Path to directory to be searched.
-    keyword : str, optional
-        Only subdirectories containing "keyword" are returned. Default is
-        None.
-    return_paths : bool
-        Indication of whether to return full path of subdirectories.
-        Default is False.
-
-    Returns
-    -------
-    List[str]
-        List of all subdirectories at "path".
-    """
-    subdirs = list()
-    for subdir in os.listdir(path):
-        is_dir = os.path.isdir(os.path.join(path, subdir))
-        is_hidden = subdir.startswith(".")
-        if is_dir and not is_hidden:
-            subdir = os.path.join(path, subdir) if return_paths else subdir
-            if (keyword and keyword in subdir) or not keyword:
-                subdirs.append(subdir)
-    return sorted(subdirs)
+    """Return sorted, nonhidden subdirectories matching an optional keyword."""
+    with os.scandir(path) as entries:
+        names = (
+            entry.path if return_paths else entry.name
+            for entry in entries
+            if not entry.name.startswith(".") and entry.is_dir()
+        )
+        return sorted(name for name in names if not keyword or keyword in name)
 
 
 def mkdir(dir_path, delete=False):
-    """
-    Creates a directory at "path".
-
-    Parameters
-    ----------
-    path : str
-        Path of directory to be created.
-    delete : bool, optional
-        Indication of whether to delete directory at path if it already
-        exists. Default is False.
-    """
+    """Create a directory, optionally removing its existing contents first."""
     if delete:
         rmdir(dir_path)
     os.makedirs(dir_path, exist_ok=True)
 
 
 def rmdir(dir_path):
-    """
-    Removes directory and all subdirectories at "path".
-
-    Parameters
-    ----------
-    dir_path : str
-        Path to directory and subdirectories to be deleted if they exist.
-    """
+    """Remove the directory tree if it exists."""
     if os.path.exists(dir_path):
         shutil.rmtree(dir_path)
 
 
+# --- ZIP archives ---
+def list_files_in_zip(zip_content):
+    """List member names in a ZIP supplied as bytes."""
+    with ZipFile(BytesIO(zip_content)) as archive:
+        return archive.namelist()
+
+
 def set_filename_in_zip(zipfile, name):
-    """
-    Sets the path for a file within a ZIP archive. If a file with the same
-    name already exists, then this routine finds a suffix to append to the
-    filename.
-
-    Parameters
-    ----------
-    zipfile : ZipFile.zipfile
-        Zip file object used to write SWC files to a ZIP archive.
-    name : str
-        Name of SWC file to be write SWC files to a ZIP archive.
-
-    Returns
-    -------
-    filename : str
-        Name of SWC file to be written to ZIP archive.
-    name : str
-        Name of SWC file to be  archive.
-    """
-    cnt = 0
+    """Find an unused SWC name, adding a numeric suffix on collisions."""
     filename = f"{name}.swc"
-    while filename in zipfile.namelist():
-        filename = f"{name}.{cnt}.swc"
-        cnt += 1
-    return filename
+    suffix = 0
+    while True:
+        try:
+            zipfile.getinfo(filename)
+        except KeyError:
+            return filename
+        filename = f"{name}.{suffix}.swc"
+        suffix += 1
 
 
-# --- IO Utils ---
 def combine_zips(zip_paths, output_zip_path):
-    """
-    Combines a list of ZIP archives into a single ZIP archive.
-
-    Parameters
-    ----------
-    zip_paths : List[str]
-        List of ZIP archieves to be combined.
-    output_zip_path : str
-        Path to ZIP archive to be written.
-    """
-    seen_files = set()
-    with ZipFile(output_zip_path, "w") as out_zip:
-        for zip_path in tqdm(zip_paths, desc="Combine ZIPs"):
-            with ZipFile(zip_path, "r") as zip_in:
-                for item in zip_in.infolist():
-                    if item.filename not in seen_files:
-                        seen_files.add(item.filename)
-                        out_zip.writestr(item, zip_in.read(item.filename))
-                    else:
+    """Combine archives, keeping the first file with each name."""
+    seen = set()
+    with ZipFile(output_zip_path, "w") as output:
+        for path in tqdm(zip_paths, desc="Combine ZIPs"):
+            with ZipFile(path) as archive:
+                for item in archive.infolist():
+                    if item.filename in seen:
                         print("File Conflict:", item.filename)
+                        continue
+                    seen.add(item.filename)
+                    output.writestr(item, archive.read(item.filename))
 
 
+# --- Text and JSON ---
 def read_json(path):
-    """
-    Reads JSON file located at the given path.
-
-    Parameters
-    ----------
-    path : str
-        Path to JSON file to be read.
-
-    Returns
-    -------
-    dict
-        Contents of JSON file.
-    """
-    if is_gcs_path(path):
-        return json.loads(read_gcs_txt(path))
-    else:
-        with open(path, "r") as f:
-            return json.load(f)
+    """Read JSON from a local file or cloud object."""
+    return json.loads(read_txt(path))
 
 
 def read_txt(path, client=None):
-    """
-    Reads txt file at the given path.
-
-    Parameters
-    ----------
-    path : str
-        Path to txt file.
-
-    Returns
-    -------
-    str
-        Text from the txt file.
-    """
+    """Read text locally or with an optional GCS or S3 client."""
     if is_s3_path(path):
         return read_s3_txt(path, client=client)
-    elif is_gcs_path(path):
+    if is_gcs_path(path):
         return read_gcs_txt(path, client=client)
-    else:
-        with open(path, "r") as f:
-            return f.read()
-
-
-def read_zip(zip_file, path):
-    """
-    Reads txt file located in a ZIP archive.
-
-    Parameters
-    ----------
-    zip_file : ZipFile
-        ZIP archive containing txt file to be read.
-    path : str
-        Path to txt file within ZIP archive to be read.
-
-    Returns
-    -------
-    str
-        Contents of text file in ZIP archive.
-    """
-    with zip_file.open(path) as f:
-        return f.read().decode("utf-8")
+    with open(path) as f:
+        return f.read()
 
 
 def update_txt(path, text, verbose=True):
-    """
-    Appends the given text to a specified text file and prints the text.
-
-    Parameters
-    ----------
-    path : str
-        Path to txt file where the text will be appended.
-    text : str
-        Text to be written to the file.
-    verbose : bool, optional
-        Indication of whether to printout text. Default is True.
-    """
-    # Printout text (if applicable)
+    """Append a line of text and optionally echo it to stdout."""
     if verbose:
         print(text)
-
-    # Update txt file
-    with open(path, "a") as file:
-        file.write(text + "\n")
+    with open(path, "a") as f:
+        f.write(text + "\n")
 
 
 def write_json(path, contents):
-    """
-    Writes "contents" to a JSON file at "path".
-
-    Parameters
-    ----------
-    path : str
-        Path that txt file is written to.
-    contents : dict
-        Contents to be written to a JSON file.
-    """
+    """Write a JSON value to a local file."""
     with open(path, "w") as f:
         json.dump(contents, f)
 
 
 def write_list(path, my_list):
-    """
-    Writes each item in a list to a text file, with each item on a new line.
-
-    Parameters
-    ----------
-    path : str
-        Path where text file is to be written.
-    my_list : list
-        The list of items to write to the file.
-    """
-    with open(path, "w") as file:
-        for item in my_list:
-            file.write(f"{item}\n")
+    """Write one item per line."""
+    with open(path, "w") as f:
+        f.writelines(f"{item}\n" for item in my_list)
 
 
 def write_txt(path, contents):
-    """
-    Writes "contents" to a txt file at "path".
-
-    Parameters
-    ----------
-    path : str
-        Path that txt file is written to.
-    contents : str
-        String to be written to txt file.
-    """
-    f = open(path, "w")
-    f.write(contents)
-    f.close()
+    """Write text to a local file."""
+    with open(path, "w") as f:
+        f.write(contents)
 
 
-# --- Cloud Utils ---
+# --- GCS ---
 def get_google_swcs_prefix(root_prefix, brain_id, segmentation_id):
-    # Determine old vs. new result
-    prefix1 = os.path.join(root_prefix, brain_id, "whole_brain")
-    prefix2 = os.path.join(root_prefix, "whole_brain", brain_id)
-    if check_gcs_prefix_exists(prefix1):
-        prefix = prefix1
-    elif check_gcs_prefix_exists(prefix2):
-        prefix = prefix2
-    else:
-        raise Exception("Unable to find Google swcs result!")
-
-    # Get SWC dirname
-    prefix = os.path.join(prefix, segmentation_id)
-    dirname = get_google_swcs_dirname(prefix)
-    return os.path.join(prefix, dirname)
+    """Find the SWC prefix in either whole-brain directory layout."""
+    for parts in ((brain_id, "whole_brain"), ("whole_brain", brain_id)):
+        path = os.path.join(root_prefix, *parts)
+        if check_gcs_prefix_exists(path):
+            prefix = os.path.join(path, segmentation_id)
+            return os.path.join(prefix, get_google_swcs_dirname(prefix))
+    raise FileNotFoundError(f"No SWCs for {brain_id} under {root_prefix}")
 
 
 def get_google_swcs_dirname(prefix):
-    for subprefix in list_gcs_subprefixes(prefix):
-        dirname = subprefix.split("/")[-2]
-        if "swc" in dirname:
-            return dirname
+    """Return the first SWC directory name, defaulting to 'swcs'."""
+    for path in list_gcs_subprefixes(prefix):
+        name = os.path.basename(path.rstrip("/"))
+        if "swc" in name:
+            return name
     return "swcs"
 
 
-def parse_cloud_path(path):
-    """
-    Parses a cloud storage path into its bucket name and key/prefix. Supports
-    paths of the form: "{scheme}://bucket_name/prefix" or without a scheme.
-
-    Parameters
-    ----------
-    path : str
-        Path to be parsed.
-
-    Returns
-    -------
-    bucket_name : str
-        Name of the bucket.
-    prefix : str
-        Cloud prefix.
-    """
-    # Remove s3:// or gs:// if present
-    if path.startswith("s3://") or path.startswith("gs://"):
-        path = path[len("s3://") :]
-
-    # Split path
-    parts = path.split("/", 1)
-    bucket_name = parts[0]
-    key = parts[1] if len(parts) > 1 else ""
-    return bucket_name, key
-
-
-# --- GCS Utils ---
 def check_gcs_file_exists(path):
-    """
-    Checks if a file exists at the given GCS path.
-
-    Parameters
-    ----------
-    path : str
-        GCS path to check.
-
-    Returns
-    -------
-    bool
-        Indication of whether the path exists.
-    """
-    bucket_name, key = parse_cloud_path(path)
-    bucket = storage.Client().bucket(bucket_name)
-    return bucket.blob(key).exists()
+    """Check for an exact object name, not just a matching prefix."""
+    bucket, key = parse_cloud_path(path)
+    return storage.Client().bucket(bucket).blob(key).exists()
 
 
 def check_gcs_prefix_exists(prefix):
-    bucket_name, key = parse_cloud_path(prefix)
-    bucket = storage.Client().bucket(bucket_name)
-    key = key.rstrip("/") + "/"
-    exists = any(bucket.list_blobs(prefix=key, max_results=1))
-    return exists
-
-
-def is_gcs_path(path):
-    """
-    Checks if the path is a GCS path.
-
-    Parameters
-    ----------
-    path : str
-        Path to be checked.
-
-    Returns
-    -------
-    bool
-        Indication of whether the path is a GCS path.
-    """
-    return path.startswith("gs://")
+    """Check for any object under a GCS directory."""
+    bucket, key = parse_cloud_path(prefix)
+    blobs = (
+        storage.Client()
+        .bucket(bucket)
+        .list_blobs(prefix=key.rstrip("/") + "/", max_results=1)
+    )
+    return any(blobs)
 
 
 def list_gcs_paths(path, extension=""):
-    """
-    Lists paths at a GCS prefix with the given extension.
-
-    Parameters
-    ----------
-    path : str
-        Path to location in a GCS bucket.
-    extension : str, optional
-        File extension of filenames to be listed. Default is an empty string.
-
-    Returns
-    -------
-    List[str]
-        Paths under the GCS prefix with the given extension.
-    """
-    # Create bucket
-    bucket_name, prefix = parse_cloud_path(path)
-    bucket = storage.Client().bucket(bucket_name)
-
-    # List paths
-    paths = list()
-    for name in [b.name for b in bucket.list_blobs(prefix=prefix)]:
-        if extension in name:
-            paths.append(os.path.join(f"gs://{bucket_name}", name))
-    return sorted(paths)
+    """List sorted GCS paths containing the requested substring."""
+    bucket, prefix = parse_cloud_path(path)
+    blobs = storage.Client().bucket(bucket).list_blobs(prefix=prefix)
+    return sorted(
+        f"gs://{bucket}/{blob.name}"
+        for blob in blobs
+        if extension in blob.name
+    )
 
 
 def list_gcs_subprefixes(path):
-    """
-    Lists all direct subdirectories of a given location in a GCS bucket.
-
-    Parameters
-    ----------
-    path : str
-        Path to location in a GCS bucket.
-
-    Returns
-    -------
-    List[str]
-         Direct subdirectories.
-    """
-    bucket_name, prefix = parse_cloud_path(path)
-    prefix = prefix.rstrip("/") + "/"
-
-    # Load blobs
+    """List direct child prefixes relative to the bucket, ending in '/'."""
+    bucket, prefix = parse_cloud_path(path)
     blobs = storage.Client().list_blobs(
-        bucket_name, prefix=prefix, delimiter="/"
+        bucket, prefix=prefix.rstrip("/") + "/", delimiter="/"
     )
-    [blob.name for blob in blobs]
-
-    # Parse directory contents
-    prefix_depth = len(prefix.split("/"))
-    subdirs = list()
-    for prefix in blobs.prefixes:
-        is_dir = prefix.endswith("/")
-        is_direct_subdir = len(prefix.split("/")) - 1 == prefix_depth
-        if is_dir and is_direct_subdir:
-            subdirs.append(prefix)
-    return subdirs
+    return [child for page in blobs.pages for child in page.prefixes]
 
 
 def read_gcs_txt(prefix, client=None):
-    """
-    Reads a txt file stored in a GCS bucket.
-
-    Parameters
-    ----------
-    path : str
-        Path to txt file to be read.
-
-    Returns
-    -------
-    str
-        Contents of txt file.
-    """
-    bucket_name, subprefix = parse_cloud_path(prefix)
+    """Download a GCS object as text."""
+    bucket, key = parse_cloud_path(prefix)
     client = client or storage.Client()
-    bucket = client.bucket(bucket_name)
-    return bucket.blob(subprefix).download_as_text()
+    return client.bucket(bucket).blob(key).download_as_text()
 
 
-# --- S3 Utils ---
-def is_s3_path(path):
-    """
-    Checks if the path is an S3 path.
-
-    Parameters
-    ----------
-    path : str
-        Path to be checked.
-
-    Returns
-    -------
-    bool
-        Indication of whether the path is an S3 path.
-    """
-    return path.startswith("s3://")
-
-
+# --- S3 ---
 def list_s3_paths(path, extension=""):
-    """
-    Lists all object keys in a public S3 bucket under a given prefix,
-    optionally filters by file extension.
-
-    Parameters
-    ----------
-    path : str
-        Path to location in an S3 bucket.
-    extension : str, optional
-        File extension to filter by. Default is an empty string.
-
-    Returns
-    -------
-    paths : List[str]
-        S3 object keys that match the prefix and extension filter.
-    """
-    # Create an anonymous client for public buckets
-    bucket_name, prefix = parse_cloud_path(path)
-    s3 = boto3.client("s3", config=Config(signature_version=UNSIGNED))
-    response = s3.list_objects_v2(Bucket=bucket_name, Prefix=prefix)
-
-    # List all objects under the prefix
-    paths = list()
-    if "Contents" in response:
-        for obj in response["Contents"]:
-            filename = obj["Key"]
-            if filename.endswith(extension):
-                path = os.path.join(f"s3://{bucket_name}", filename)
-                paths.append(path)
-    return paths
+    """List all public S3 objects under a prefix matching the suffix."""
+    bucket, prefix = parse_cloud_path(path)
+    client = boto3.client("s3", config=Config(signature_version=UNSIGNED))
+    paginator = client.get_paginator("list_objects_v2")
+    return [
+        f"s3://{bucket}/{obj['Key']}"
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix)
+        for obj in page.get("Contents", ())
+        if obj["Key"].endswith(extension)
+    ]
 
 
 def read_s3_txt(prefix, client=None):
-    """
-    Reads a txt file stored in an S3 bucket.
-
-    Parameters
-    ----------
-    prefix : str
-        Path to txt file to be read.
-
-    Returns
-    -------
-    str
-        Contents of txt file.
-    """
-    bucket_name, subprefix = parse_cloud_path(prefix)
-    client = boto3.client("s3", config=Config(signature_version=UNSIGNED))
-    obj = client.get_object(Bucket=bucket_name, Key=subprefix)
-    return obj["Body"].read().decode("utf-8")
+    """Read an S3 object as UTF-8, using anonymous access by default."""
+    bucket, key = parse_cloud_path(prefix)
+    client = client or boto3.client(
+        "s3", config=Config(signature_version=UNSIGNED)
+    )
+    return client.get_object(Bucket=bucket, Key=key)["Body"].read().decode()
 
 
 def upload_dir_to_s3(dir_path, bucket_name, prefix):
-    """
-    Uploads a directory on the local machine to an S3 bucket.
+    """Upload a directory tree with one client and a shared worker pool."""
+    client = boto3.client("s3")
 
-    Parameters
-    ----------
-    dir_path : str
-        Path to directory to be written to S3.
-    bucket_name : str
-        Name of S3 bucket.
-    prefix : str
-        Path within S3 bucket.
-    """
-    # Upload files
-    with ThreadPoolExecutor() as executor:
-        for name in os.listdir(dir_path):
-            src_path = os.path.join(dir_path, name)
-            dst_path = os.path.join(prefix, name)
-            if os.path.isdir(src_path):
-                subprefix = os.path.join(prefix, name)
-                upload_dir_to_s3(src_path, bucket_name, subprefix)
-            else:
-                executor.submit(
-                    upload_file_to_s3(src_path, bucket_name, dst_path)
-                )
+    def upload(path):
+        """Preserve each file's path relative to the source directory."""
+        key = os.path.join(prefix, os.path.relpath(path, dir_path))
+        client.upload_file(path, bucket_name, key)
+
+    # Consume the results so upload failures propagate to the caller.
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(upload, _local_files(dir_path)))
+
+
+def _local_files(directory):
+    """Yield files recursively without following directory symlinks."""
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                yield from _local_files(entry.path)
+            elif entry.is_file():
+                yield entry.path
 
 
 def upload_file_to_s3(src_path, bucket_name, dst_path):
-    """
-    Writes a single file on the local machine to an S3 bucket.
-
-    Parameters
-    ----------
-    src_path : str
-        Path to file to be written to S3.
-    bucket_name : str
-        Name of S3 bucket.
-    dst_path : str
-        Path within S3 bucket that source file is to be written to.
-    """
-    s3 = boto3.client("s3")
-    s3.upload_file(src_path, bucket_name, dst_path)
+    """Upload a local file to an S3 object key."""
+    boto3.client("s3").upload_file(src_path, bucket_name, dst_path)
