@@ -16,15 +16,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from arborist.models.arborist import ArboristEncoder
+from neuron_proofreader.models.resnet3d import ResNet3D18
 from neuron_proofreader.models.vision_models import CNN3D, CenterWeightedPool3D
 
 
 class VisionEncoder(nn.Module):
     """
-    Image encoder for the single-task proofreading models: a CNN3D backbone
-    without an output head, a task-specific 1x1 conv and center-weighted pool
-    on its final stage, and a projection of the concatenated pooled features
-    to the image embedding.
+    Project pooled CNN3D or ResNet-3D features to an image embedding.
 
     Parameters
     ----------
@@ -34,36 +32,60 @@ class VisionEncoder(nn.Module):
         Image embedding dimension. Default is 96.
     dropout : float, optional
         Dropout after the projection. Default is 0.1.
-    **cnn_kwargs
-        Forwarded to CNN3D (e.g. base_channels, depth, block_type,
-        max_channels, pool_stage_idxs).
+    vision_backbone : str, optional
+        "cnn3d" (default) uses multi-scale and task-specific pooling.
+        "resnet3d" uses ResNet-18 with global average pooling.
+    **backbone_kwargs
+        Options for the selected architecture, e.g. channels and layers
+        for ResNet or base_channels and depth for CNN3D.
     """
 
-    def __init__(self, input_shape, embed_dim=96, dropout=0.1, **cnn_kwargs):
+    def __init__(
+        self,
+        input_shape,
+        embed_dim=96,
+        dropout=0.1,
+        vision_backbone="cnn3d",
+        **backbone_kwargs,
+    ):
         """Instantiates a VisionEncoder object."""
         super().__init__()
         self.config = {
             "input_shape": tuple(input_shape),
             "embed_dim": embed_dim,
             "dropout": dropout,
-            **cnn_kwargs,
+            **backbone_kwargs,
         }
         self.embed_dim = embed_dim
-        self.backbone = CNN3D(input_shape, use_output_head=False, **cnn_kwargs)
 
+        # Preserve the original CNN configuration and parameter names.
+        if vision_backbone == "cnn3d":
+            self.backbone = CNN3D(
+                input_shape, use_output_head=False, **backbone_kwargs
+            )
+            feature_dim = self._init_task_pool()
+        elif vision_backbone == "resnet3d":
+            self.config["vision_backbone"] = vision_backbone
+            self.backbone = ResNet3D18(
+                input_shape, include_head=False, **backbone_kwargs
+            )
+            feature_dim = self.backbone.feature_dim
+        else:
+            raise ValueError(f"Unknown vision backbone: {vision_backbone!r}")
+
+        self.proj = nn.Sequential(
+            nn.Linear(feature_dim, embed_dim), nn.GELU(), nn.Dropout(dropout)
+        )
+
+    def _init_task_pool(self):
+        """Append a task-specific pooled feature map to the CNN features."""
         final_idx = self.backbone.pool_stage_idxs[-1]
         final_channels = self.backbone.encode.blocks[final_idx].out_channels
         sigma = self.backbone.config["center_pool_sigma"]
         learnable_sigma = self.backbone.config["learnable_center_sigma"]
         self.task_conv = nn.Conv3d(final_channels, final_channels, 1)
         self.task_pool = CenterWeightedPool3D(sigma, learnable_sigma)
-        self.proj = nn.Sequential(
-            nn.Linear(
-                self.backbone.feature_dim + 2 * final_channels, embed_dim
-            ),
-            nn.GELU(),
-            nn.Dropout(dropout),
-        )
+        return self.backbone.feature_dim + 2 * final_channels
 
     def forward(self, img):
         """
@@ -81,6 +103,14 @@ class VisionEncoder(nn.Module):
         # instead of allocating an intermediate fp32 copy of the 3D volume.
         if not torch.is_autocast_enabled():
             img = img.to(next(self.backbone.parameters()).dtype)
+        if isinstance(self.backbone, CNN3D):
+            features = self._cnn_features(img)
+        else:
+            features = self.backbone(img)
+        return self.proj(features).float()
+
+    def _cnn_features(self, img):
+        """Pool shared and task-specific features from one CNN pass."""
         stages = self.backbone.encode(img)
 
         # Multi-scale pooling of the backbone stages (center-weighted + max)
@@ -96,7 +126,7 @@ class VisionEncoder(nn.Module):
         task = self.task_conv(stages[self.backbone.pool_stage_idxs[-1]])
         task = _center_and_max(task, self.task_pool)
 
-        return self.proj(torch.cat([shared, task], dim=1)).float()
+        return torch.cat([shared, task], dim=1)
 
 
 class MultimodalEncoder(nn.Module):
@@ -116,8 +146,10 @@ class MultimodalEncoder(nn.Module):
         Forwarded to Arborist. Default is None.
     dropout : float, optional
         Dropout in the vision projection. Default is 0.1.
+    vision_backbone : str, optional
+        Image backbone: "cnn3d" (default) or "resnet3d".
     **vision_backbone_kwargs
-        Forwarded to CNN3D (e.g. base_channels, depth, block_type).
+        Forwarded to the selected vision backbone.
     """
 
     def __init__(
@@ -127,6 +159,7 @@ class MultimodalEncoder(nn.Module):
         arborist_latent_dim=64,
         arborist_kwargs=None,
         dropout=0.1,
+        vision_backbone="cnn3d",
         **vision_backbone_kwargs,
     ):
         """Instantiates a MultimodalEncoder object."""
@@ -135,6 +168,7 @@ class MultimodalEncoder(nn.Module):
             patch_shape,
             img_embed_dim,
             dropout,
+            vision_backbone=vision_backbone,
             **vision_backbone_kwargs,
         )
         self.arborist = ArboristEncoder(
