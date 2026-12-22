@@ -70,7 +70,7 @@ class IntensityAugmentation:
     blur_sigma_range: Tuple[float, float] = (0.3, 0.8)
 
     def __call__(
-        self, image: np.ndarray, rng: np.random.Generator
+        self, img: np.ndarray, rng: np.random.Generator
     ) -> np.ndarray:
         """Apply contrast, illumination, noise and blur to the image only."""
         # Vary the background estimate and gain.
@@ -79,22 +79,20 @@ class IntensityAugmentation:
                 rng.uniform(-self.offset_jitter, self.offset_jitter)
             )
             gain = np.exp(rng.uniform(-self.scale_jitter, self.scale_jitter))
-            image = (image - offset) / np.float32(gain)
+            img = (img - offset) / np.float32(gain)
 
         # Simulate uneven illumination, sensor noise and optical blur.
         if self.bias_field_max:
-            image = image + self.bias_field(image.shape, rng)
+            img = img + self.bias_field(img.shape, rng)
         if self.noise_std_max:
             std = rng.uniform(0, self.noise_std_max)
             if std > 0:
-                image = image + rng.normal(0, std, image.shape).astype(
-                    np.float32
-                )
+                img = img + rng.normal(0, std, img.shape).astype(np.float32)
         if self.blur_prob and rng.random() < self.blur_prob:
-            image = gaussian_filter(
-                image, sigma=rng.uniform(*self.blur_sigma_range)
+            img = gaussian_filter(
+                img, sigma=rng.uniform(*self.blur_sigma_range)
             )
-        return image
+        return img
 
     def bias_field(self, shape, rng: np.random.Generator) -> np.ndarray:
         """Interpolate a coarse zero-mean illumination field over the patch."""
@@ -120,19 +118,17 @@ class AdaptiveAsinh:
     ) -> np.ndarray:
         """Compute asinh((I - p50) / (4 * max(p90 - p50, 1)))."""
         # Estimate background from positive voxels, excluding zero padding.
-        image = np.ascontiguousarray(raw, dtype=np.float32)
-        positive = image[image > 0]
+        img = np.ascontiguousarray(raw, dtype=np.float32)
+        positive = img[img > 0]
         median, high = (
             np.percentile(positive, (50, 90)) if positive.size else (0, 0)
         )
-        image = (image - np.float32(median)) / np.float32(
-            max(high - median, 1)
-        )
+        img = (img - np.float32(median)) / np.float32(max(high - median, 1))
 
         # Perturb linear intensities before compressing the dynamic range.
         if rng is not None:
-            image = self.augment(image, rng)
-        return np.arcsinh(image / np.float32(4))
+            img = self.augment(img, rng)
+        return np.arcsinh(img / np.float32(4))
 
 
 @dataclass(frozen=True)
@@ -155,5 +151,5 @@ class PatchTransform:
         view = SpatialTransform.sample(
             raw.shape, self.shape, self.max_shift, rng
         )
-        image = self.intensity(view(raw), rng)
-        return np.stack((image, view(mask).astype(np.float32, copy=False)))
+        img = self.intensity(view(raw), rng)
+        return np.stack((img, view(mask).astype(np.float32, copy=False)))
