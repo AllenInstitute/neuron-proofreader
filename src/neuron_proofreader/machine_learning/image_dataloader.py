@@ -4,7 +4,7 @@ Created on Tue Jan 13 15:00:00 2026
 @author: Anna Grim
 @email: anna.grim@alleninstitute.org
 
-Parallel reads of local and cloud image patches.
+Code for parallelizing reading image patches from the cloud.
 
 """
 
@@ -57,29 +57,24 @@ class TensorStoreImage:
         img_path : str
             Path to image.
         """
-        # Open a local Zarr array or the configured cloud volume.
+        # Load image
+        bucket_name, inner_path = io_util.parse_cloud_path(img_path)
         self.img_path = img_path
-        cloud = io_util.is_s3_path(img_path) or io_util.is_gcs_path(img_path)
-        if cloud:
-            bucket, path = io_util.parse_cloud_path(img_path)
-            spec = {
+        self.img = ts.open(
+            {
                 "driver": img_util.get_driver(img_path),
                 "kvstore": {
                     "driver": img_util.get_storage_driver(img_path),
-                    "bucket": bucket,
-                    "path": path,
+                    "bucket": bucket_name,
+                    "path": inner_path,
                 },
                 "recheck_cached_data": "open",
-            }
-        else:
-            spec = {
-                "driver": "zarr",
-                "kvstore": {"driver": "file", "path": img_path},
-            }
-        self.img = ts.open(spec, context=self.context, read=True).result()
+            },
+            context=self.context,
+        ).result()
 
         # Check for Google segmentation
-        if cloud and "from_google" in img_path:
+        if "from_google" in img_path:
             self.img = self.img[ts.d[:].transpose[3, 2, 1, 0]]
 
         # Check dimensions
