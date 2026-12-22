@@ -8,34 +8,17 @@ Miscellaneous helper routines.
 
 """
 
-from random import sample
+from random import choice
 
 import psutil
 
 
 # --- Dictionary Utils ---
 def find_best(my_dict, maximize=True):
-    """
-    Finds the key associated with the largest integer or longest list.
-
-    Parameters
-    ----------
-    my_dict : dict
-        Dictionary to be searched.
-    maximize : bool, optional
-        Indication of whether to find the largest/longest or
-        smallest/shortest.
-
-    Returns
-    -------
-    hashable
-        Key associated with the longest list or largest integer in "my_dict".
-    """
+    """Return the key with the largest or smallest value or collection size."""
 
     def score(v):
-        """
-        Assigns a score to a given value.
-        """
+        """Compare numbers directly and containers by length."""
         return v if isinstance(v, (int, float)) else len(v)
 
     optimize = max if maximize else min
@@ -43,98 +26,34 @@ def find_best(my_dict, maximize=True):
 
 
 def remove_items(my_dict, keys):
-    """
-    Removes dictionary items corresponding to "keys".
-
-    Parameters
-    ----------
-    my_dict : dict
-        Dictionary to be edited.
-    keys : list
-        List of keys to be deleted from "my_dict".
-
-    Returns
-    -------
-    dict
-        Updated dictionary.
-    """
+    """Return a copy of the dictionary without the specified keys."""
+    keys = set(keys)
     return {k: v for k, v in my_dict.items() if k not in keys}
 
 
 # --- Miscellaneous ---
 def get_memory_usage():
-    """
-    Gets the current memory usage in gigabytes.
-
-    Returns
-    -------
-    float
-        Current memory usage in gigabytes.
-    """
+    """Return system memory usage in decimal gigabytes."""
     return psutil.virtual_memory().used / 1e9
 
 
 def numpy_to_hashable(arr):
-    """
-    Converts a numpy array to a hashable data structure.
-
-    Parameters
-    ----------
-    arr : numpy.ndarray
-        Array to be converted.
-
-    Returns
-    -------
-    list
-        Hashable items from "arr".
-    """
+    """Convert the rows of a 2D array to tuples."""
     return [tuple(item) for item in arr.tolist()]
 
 
 def sample_once(my_container):
-    """
-    Samples a single element from the given container.
-
-    Parameters
-    ----------
-    my_container : container
-        Container to be sampled from.
-
-    Returns
-    -------
-    hashable
-        Single element from the given container.
-    """
-    if not isinstance(my_container, list):
-        return sample(list(my_container), 1)[0]
-    else:
-        return sample(my_container, 1)[0]
+    """Choose one element uniformly from a nonempty collection."""
+    if not isinstance(my_container, (list, tuple, range)):
+        my_container = tuple(my_container)
+    return choice(my_container)
 
 
 def time_writer(t, unit="seconds"):
-    """
-    Converts a runtime to a larger unit of time if applicable.
-
-    Parameters
-    ----------
-    t : float
-        Runtime.
-    unit : str, optional
-        Unit that the given time is expressed in. Default is "seconds".
-
-    Returns
-    -------
-    float
-        Runtime
-    str
-        Unit of time.
-    """
-    assert unit in ["seconds", "minutes", "hours"]
-    upd_unit = {"seconds": "minutes", "minutes": "hours"}
-    if t < 60 or unit == "hours":
-        return t, unit
-    else:
-        t /= 60
-        unit = upd_unit[unit]
-        t, unit = time_writer(t, unit=unit)
+    """Convert a duration to minutes or hours when it reaches 60 units."""
+    assert unit in ("seconds", "minutes", "hours")
+    if unit == "seconds" and t >= 60:
+        t, unit = t / 60, "minutes"
+    if unit == "minutes" and t >= 60:
+        t, unit = t / 60, "hours"
     return t, unit
