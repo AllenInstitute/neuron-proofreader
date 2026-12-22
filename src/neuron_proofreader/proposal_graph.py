@@ -119,7 +119,6 @@ class ProposalGraph(FragmentsGraph):
         j : int
             Node ID
         """
-        # has_node is O(1); "i in self.node_indices()" is a linear scan
         assert self.has_node(i) and self.has_node(j)
         self.node_proposals[i].add(j)
         self.node_proposals[j].add(i)
@@ -182,8 +181,6 @@ class ProposalGraph(FragmentsGraph):
             gt_graph = FragmentsGraph(anisotropy=self.anisotropy)
             gt_graph.load(self.gt_path)
             self.gt_accepts, on_gt_ids = groundtruth_generation.run(gt_graph, self)
-            # Remove proposals where either fragment has no GT alignment —
-            # their labels are unknown and would corrupt training.
             unlabeled = set()
             for p in self.proposals:
                 i, j = tuple(p)
@@ -221,9 +218,9 @@ class ProposalGraph(FragmentsGraph):
             corresponding nodes; otherwise, False
         """
         i, j = proposal
-        single_i = len(self.node_proposals.get(i, ())) == 1
-        single_j = len(self.node_proposals.get(j, ())) == 1
-        return single_i and single_j
+        is_single_i = len(self.node_proposals.get(i, ())) == 1
+        is_single_j = len(self.node_proposals.get(j, ())) == 1
+        return is_single_i and is_single_j
 
     def is_leaf2leaf(self, proposal):
         """
