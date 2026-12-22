@@ -130,7 +130,7 @@ class SubgraphSampler:
 
             # Update queue
             for i in [node1, node2]:
-                for j in self.graph.node_proposals[i]:
+                for j in self.graph.node_proposals.get(i, ()):
                     proposal_ij = frozenset({i, j})
                     if proposal_ij not in visited:
                         queue.append(proposal_ij)
@@ -183,7 +183,7 @@ class SubgraphSampler:
             # Update queue
             for j in subgraph.pg_neighbors(i):
                 if j not in visited:
-                    n_j = len(self.graph.node_proposals[j])
+                    n_j = len(self.graph.node_proposals.get(j, ()))
                     d_j = min(d_i + 1, -n_j)
                     if d_j <= self.gnn_depth:
                         queue.append((j, d_j))
@@ -219,10 +219,9 @@ class SubgraphSampler:
                 subgraph.pg_add_edge(i, curr)
 
     def add_proposals(self, subgraph, queue, visited, i):
-        nodes = list(self.graph.node_proposals[i])
-        while not subgraph.is_full() and nodes:
-            # Visit proposal
-            j = nodes.pop(0)
+        for j in self.graph.node_proposals.get(i, ()):
+            if subgraph.is_full():
+                break
             pair = frozenset({i, j})
 
             # Add proposal to graph
@@ -270,13 +269,14 @@ class SubgraphSampler:
             True if node needs to be contained in the computation graph;
             otherwise, False.
         """
-        is_irreducible = self.graph.degree(i) != 2
-        has_proposals = len(self.graph.node_proposals[i]) > 0
-        return is_irreducible or has_proposals
+        return self.graph.degree(i) != 2 or bool(
+            self.graph.node_proposals.get(i)
+        )
 
     def node2cluster(self, i):
-        if self.graph.node_proposals[i]:
-            j = util.sample_once(self.graph.node_proposals[i])
+        neighbors = self.graph.node_proposals.get(i)
+        if neighbors:
+            j = util.sample_once(neighbors)
             if frozenset({i, j}) in self.clusters:
                 return self.clusters[frozenset({i, j})]
         return set()

@@ -74,9 +74,9 @@ class ProposalGenerator:
         if self.graph.verbose:
             iterator = tqdm(iterator, desc="Proposal Generation")
 
-        # Cable length of every fragment in one vectorized pass, instead of
-        # a DFS from each leaf.
-        node_cable_length = self.graph.node_cable_lengths()
+        # Skip the full graph scan when the size filter is disabled.
+        min_length = self.min_size_with_proposals
+        lengths = self.graph.node_cable_lengths() if min_length > 0 else None
 
         # Main
         connections = dict()
@@ -85,10 +85,10 @@ class ProposalGenerator:
             connections[self.component_pair(*proposal)] = proposal
         for leaf in iterator:
             # Check if fragment satisfies size requirement
-            if node_cable_length[leaf] < self.min_size_with_proposals:
+            if lengths is not None and lengths[leaf] < min_length:
                 continue
             n_open = self.max_proposals_per_leaf - len(
-                self.graph.node_proposals[leaf]
+                self.graph.node_proposals.get(leaf, ())
             )
             if n_open <= 0:
                 continue
@@ -155,12 +155,13 @@ class ProposalGenerator:
             Node IDs that are valid proposal candidates for the given leaf.
         """
         # Search for nearby nodes
+        excluded = self.excluded.get(leaf, ())
         pts_dict = dict()
         for node in self.query_nbhd(leaf, radius):
             component_id = self.graph.node_component_id[node]
             if component_id == self.graph.node_component_id[leaf]:
                 continue
-            if component_id in self.excluded[leaf]:
+            if component_id in excluded:
                 continue
             dist = self.graph.dist(leaf, node)
             if component_id not in pts_dict:
@@ -461,7 +462,7 @@ def trim_proposal_endpoints(graph, proposal, max_depth=20):
         """
         idx = 1
         path = graph.path_from_leaf(leaf, max_depth=max_depth)
-        while idx < len(path) and len(graph.node_proposals[path[idx]]) == 0:
+        while idx < len(path) and not graph.node_proposals.get(path[idx]):
             idx += 1
         return np.array(path[:idx], dtype=int)
 

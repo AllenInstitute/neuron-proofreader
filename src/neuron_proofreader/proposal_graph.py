@@ -221,8 +221,8 @@ class ProposalGraph(FragmentsGraph):
             corresponding nodes; otherwise, False
         """
         i, j = proposal
-        single_i = len(self.node_proposals[i]) == 1
-        single_j = len(self.node_proposals[j]) == 1
+        single_i = len(self.node_proposals.get(i, ())) == 1
+        single_j = len(self.node_proposals.get(j, ())) == 1
         return single_i and single_j
 
     def is_leaf2leaf(self, proposal):
