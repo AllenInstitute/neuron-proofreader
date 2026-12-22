@@ -313,8 +313,7 @@ def nearest_other_component(
     # Search KD-Tree
     out_query, out_hit, out_dist = list(), list(), list()
     for start in chunks:
-        # Query k nearest neighbors within radius (bound is exclusive, so
-        # nudge it up to match query_ball_point's inclusive radius)
+        # Query k nearest neighbors within radius
         nodes = query_nodes[start : start + chunk_size]
         dists, idxs = graph.kdtree.query(
             graph.node_xyz[nodes],
@@ -406,8 +405,7 @@ def is_double(graph, labels, sizes, query_nodes, hit_nodes, hit_dists):
     numpy.ndarray
         Boolean array indexed by component index.
     """
-    # Nothing projected onto another component, e.g. a sparse graph after
-    # heavy cable length filtering.
+    # Nothing projected onto another component
     if len(query_nodes) == 0:
         return np.zeros(len(sizes), dtype=bool)
 
@@ -550,7 +548,7 @@ def make_digital_lines(p1s, p2s):
     n_seg = n[seg]
     with np.errstate(divide="ignore", invalid="ignore"):
         t = k * (1.0 / n_seg)
-    t[k == n_seg] = 1.0  # linspace sets the endpoint exactly; covers n == 0
+    t[k == n_seg] = 1.0
     return np.round(p1s[seg] + t[:, None] * diffs[seg]).astype(int)
 
 
