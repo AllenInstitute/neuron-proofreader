@@ -285,7 +285,8 @@ class PatchLoader(ABC):
         patch : numpy.ndarray
             Preprocessed image patch.
         """
-        return self.finish_read(self.img.read_async(center, shape), center, shape)
+        future = self.img.read_async(center, shape)
+        return self.finish_read(future, center, shape)
 
     def finish_read(self, future, center, shape):
         """
@@ -298,7 +299,7 @@ class PatchLoader(ABC):
         """
         Clips and percentile-normalizes a raw patch.
         """
-        if np.issubdtype(patch.dtype, np.unsignedinteger) and patch.itemsize <= 2:
+        if patch.dtype.kind == "u" and patch.itemsize <= 2:
             return img_util.normalize_lut(
                 patch, self.brightness_clip, percentiles=self.percentiles
             )
@@ -335,7 +336,14 @@ class PatchLoader(ABC):
 
 class DetectionPatchLoader(PatchLoader):
 
-    # --- Implementation of Abstract Inferface ---
+    def read_raw_patch(self, node, shape):
+        """Return the ZYX center, raw window and mask before preprocessing."""
+        center = self.graph.node_voxel(node)
+        raw = self.img.read(center, shape)
+        mask = self.create_mask(center, shape, node)
+        return center, raw, mask
+
+    # --- Implementation of Abstract Interface ---
     def __call__(
         self, node, read=None, subgraph_radius=None, graph_transform=None
     ):
