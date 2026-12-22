@@ -114,7 +114,6 @@ class AdaptiveAsinh:
     """Mask-free microscopy normalization with optional training noise."""
 
     augment: IntensityAugmentation = IntensityAugmentation()
-    z_dropout_prob: float = 0.1
 
     def __call__(
         self, raw: np.ndarray, rng: Optional[np.random.Generator] = None
@@ -133,15 +132,7 @@ class AdaptiveAsinh:
         # Perturb linear intensities before compressing the dynamic range.
         if rng is not None:
             image = self.augment(image, rng)
-        image = np.arcsinh(image / np.float32(4))
-
-        # Simulate missing sections in normalized space, not in the mask.
-        if rng is not None and rng.random() < self.z_dropout_prob:
-            span = int(rng.integers(1, 3))
-            start = int(rng.integers(image.shape[0]))
-            stop = start + span
-            image[start:stop] = 0
-        return image
+        return np.arcsinh(image / np.float32(4))
 
 
 @dataclass(frozen=True)
