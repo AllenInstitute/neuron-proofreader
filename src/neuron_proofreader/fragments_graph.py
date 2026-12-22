@@ -117,7 +117,7 @@ class FragmentsGraph(SkeletonGraph):
             self.component_id_to_swc_id[component_id] = swc_id
             self.node_component_id[node_id] = component_id
             self.node_feats["radius"][node_id] = 20
-            self.node_feats["type"][node_id] = 1  # SWC compartment code: soma
+            self.node_feats["type"][node_id] = 1
             self.node_xyz[node_id] = xyz
             self.soma_centroids.append(xyz)
 
@@ -187,15 +187,11 @@ class FragmentsGraph(SkeletonGraph):
 
     # --- Image Coordinate Helpers ---
     def node_voxel(self, i):
-        """
-        Gets the voxel coordinate of the given node.
-        """
+        """Gets the voxel coordinate of the given node."""
         return img_util.to_voxels(self.node_xyz[i], self.anisotropy)
 
     def node_local_voxel(self, node, offset):
-        """
-        Computes the local voxel coordinate of the given node within a patch.
-        """
+        """Computes the local voxel coordinate of the given node within a patch."""
         return tuple([v - o for v, o in zip(self.node_voxel(node), offset)])
 
     def nodes_local_voxels(self, nodes, offset):
