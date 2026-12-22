@@ -9,7 +9,6 @@ Code for processing geometric data.
 """
 
 from itertools import chain
-from scipy.interpolate import UnivariateSpline
 from scipy.linalg import svd
 from scipy.spatial.distance import euclidean
 from tqdm import tqdm
@@ -17,162 +16,33 @@ from tqdm import tqdm
 import numpy as np
 import rustworkx as rx
 
+from arborist.utils import geometry
 
-def fit_spline_1d(pts, k=3, s=None):
-    """
-    Fits a spline to 1D curve.
-
-    Parameters
-    ----------
-    pts : numpy.ndarray
-        Points to be smoothed.
-    k : int, optional
-        Degree of the spline. Default is 3.
-    s : float, optional
-        Parameter that controls the smoothness of the spline. Default is None.
-
-    Returns
-    -------
-    UnivariateSpline
-        Spline fit to the given points.
-    """
-    t = np.linspace(0, 1, len(pts))
-    s = len(pts) / s if s else len(pts) / 15
-    return UnivariateSpline(t, pts, k=k, s=s)
-
-
-def fit_spline_3d(pts, k=3, s=None):
-    """
-    Fits a cubic spline to an array containing xyz coordinates.
-
-    Parameters
-    ----------
-    pts : numpy.ndarray
-        Array of xyz coordinates to be smoothed.
-    k : int, optional
-        Degree of the spline. Default is 3.
-    s : float, optional
-        Parameter that controls the smoothness of the spline. Default is None.
-
-    Returns
-    -------
-    spline_x : UnivariateSpline
-        Spline fit to x-coordinates of the given points.
-    spline_y : UnivariateSpline
-        Spline fit to the y-coordinates of the given points.
-    spline_z : UnivariateSpline
-        Spline fit to the z-coordinates of the given points.
-    """
-    spline_x = fit_spline_1d(pts[:, 0], k=k, s=s)
-    spline_y = fit_spline_1d(pts[:, 1], k=k, s=s)
-    spline_z = fit_spline_1d(pts[:, 2], k=k, s=s)
-    return spline_x, spline_y, spline_z
-
-
-def path_length(curve):
-    """
-    Computes the Euclidean length of the given curve.
-
-    Parameters
-    ----------
-    curve : numpy.ndarray
-        Array of points that form an n-d curve.
-
-    Returns
-    -------
-    float
-        Euclidean length of the given curve.
-    """
-    return np.linalg.norm(np.diff(curve, axis=0), axis=1).sum()
+# Keep the public spline helpers shared with Arborist.
+fit_spline_1d = geometry.fit_spline_1d
+fit_spline_3d = geometry.fit_spline_3d
+path_length = geometry.path_length
 
 
 def resample_curve_1d(pts, n_pts=None, s=None):
-    """
-    Smooths a 1D curve by fitting a spline and resampling it.
-
-    Parameters
-    ----------
-    n_pts : int or None, optional
-        Number of points to resample.
-    s : float, optional
-        Parameter that controls the smoothness of the spline. Default is None.
-
-    Returns
-    -------
-    numpy.ndarray
-        Resampled points.
-    """
-    # Fit spline
-    dt = max(n_pts or len(pts), 5)
-    k = min(3, len(pts) - 1)
-
-    # Check for degenerate case
-    if k == 0:
+    """Resample a scalar curve, preserving explicit singleton repeat counts."""
+    if len(pts) == 1 and n_pts is not None:
         return np.repeat(pts, n_pts, axis=0)
-
-    # Resample points
-    t = np.linspace(0, 1, dt)
-    spline = fit_spline_1d(pts, k=k, s=s)
-    return spline(t)
+    return geometry.resample_curve_1d(pts, n_pts=n_pts, s=s)
 
 
 def resample_curve_3d(pts, n_pts=None, s=None):
-    """
-    Smooths an Nx3 array of points by fitting a spline. Points are assumed
-    to form a continuous curve that does not have any branching points.
-
-    Parameters
-    ----------
-    pts: numpy.ndarray
-        Array of points to be smoothed.
-    n_pts : int
-        Number of points to be sampled from the spline. Default is None.
-    s : float
-        Parameter that controls the smoothness of the spline. Default is None.
-
-    Returns
-    -------
-    pts : numpy.ndarray
-        Resampled points.
-    """
-    # Compute spline parameters
-    dt = max(n_pts or len(pts), 5)
-    k = min(3, len(pts) - 1)
-
-    # Check for degenerate case
-    if k == 0:
+    """Resample an XYZ curve, preserving explicit singleton repeat counts."""
+    if len(pts) == 1 and n_pts is not None:
         return np.repeat(pts, n_pts, axis=0)
-
-    # Fit spline
-    spline_x, spline_y, spline_z = fit_spline_3d(pts, k=k, s=s)
-
-    # Resample points
-    t = np.linspace(0, 1, dt)
-    pts = np.column_stack(
-        (
-            spline_x(t).astype(np.float32),
-            spline_y(t).astype(np.float32),
-            spline_z(t).astype(np.float32),
-        )
-    )
-    return pts
+    return geometry.resample_curve_3d(pts, n_pts=n_pts, s=s)
 
 
 # --- Fragment Filtering ---
 def remove_doubles(graph, max_cable_length, search_radius=15):
-    """
-    Removes connected components from the graph that are likely doubles
-    caused by image ghosting artifacts.
+    """Remove short, unbranched fragments that look like imaging ghosts.
 
-    Parameters
-    ----------
-    graph : SkeletonGraph
-        Graph to be searched for doubles.
-    max_cable_length : float
-        Maximum cable length of connected components to be searched.
-    search_radius : float, optional
-        Radius (in microns) used to search for nodes of other components.
-        Default is 15.
+    Both the cable-length limit and the neighbor search radius are in µm.
     """
     # Label nodes by connected component
     nodes, labels, sizes = component_labels(graph)
@@ -199,59 +69,29 @@ def remove_doubles(graph, max_cable_length, search_radius=15):
             f"{is_candidate.sum()} candidate components"
         )
 
-    # Update graph
-    graph.remove_nodes(nodes_to_remove)
+    # Removing nodes rebuilds all component labels and the KD-tree.
+    if nodes_to_remove.size:
+        graph.remove_nodes(nodes_to_remove)
 
 
 def component_labels(graph):
-    """
-    Labels every node with the index of its connected component.
+    """Return node IDs, dense component labels and component sizes.
 
-    Parameters
-    ----------
-    graph : SkeletonGraph
-        Graph to be labeled.
-
-    Returns
-    -------
-    nodes : numpy.ndarray
-        All node IDs in the graph.
-    labels : numpy.ndarray
-        Array indexed by node ID that gives the component index, or -1 for
-        IDs that are not in the graph.
-    sizes : numpy.ndarray
-        Number of nodes in each component.
+    Labels are indexed by node ID, with -1 for removed nodes.
     """
     components = rx.connected_components(graph)
     n_components = len(components)
     sizes = np.fromiter(map(len, components), np.int64, n_components)
     nodes = np.fromiter(chain.from_iterable(components), np.int64, sizes.sum())
 
-    n_ids = max(graph.node_indices(), default=-1) + 1
+    n_ids = int(nodes.max(initial=-1)) + 1
     labels = np.full(n_ids, -1, dtype=np.int64)
     labels[nodes] = np.repeat(np.arange(n_components), sizes)
     return nodes, labels, sizes
 
 
 def find_candidate_components(graph, labels, max_cable_length):
-    """
-    Finds unbranched components that are short enough to possibly be
-    doubles.
-
-    Parameters
-    ----------
-    graph : SkeletonGraph
-        Graph to be searched.
-    labels : numpy.ndarray
-        Component index of each node, see "component_labels".
-    max_cable_length : float
-        Maximum cable length of a candidate component.
-
-    Returns
-    -------
-    numpy.ndarray
-        Boolean array indexed by component index.
-    """
+    """Flag unbranched components within the cable-length limit."""
     n_components = labels.max() + 1
     edges, edge_lengths = graph.edge_lengths()
 
@@ -265,104 +105,70 @@ def find_candidate_components(graph, labels, max_cable_length):
         labels[edges[:, 0]], weights=edge_lengths, minlength=n_components
     )
 
-    is_short = cable_lengths <= max_cable_length
-    return ~has_branch & is_short
+    return ~has_branch & (cable_lengths <= max_cable_length)
 
 
 def nearest_other_component(
     graph, query_nodes, radius, k=32, chunk_size=500000
 ):
+    """Find the nearest other component within an inclusive radius.
+
+    Return aligned query IDs, neighbor IDs and distances, omitting misses.
+    Bound memory by querying at most chunk_size nodes and k neighbors at a
+    time. If all k belong to the query component, check the full ball.
     """
-    Finds, for each query node, the nearest node that belongs to a different
-    connected component and lies within "radius".
+    if not len(query_nodes):
+        return np.empty(0, int), np.empty(0, int), np.empty(0, float)
 
-
-
-    Parameters
-    ----------
-    graph : SkeletonGraph
-        Graph with "kdtree", "node_xyz", and "node_component_id" set.
-    query_nodes : numpy.ndarray
-        Node IDs to query.
-    radius : float
-        Search radius (inclusive).
-    k : int, optional
-        Number of nearest neighbors requested per node. Default is 32.
-    chunk_size : int, optional
-        Number of query nodes processed per KD-tree call, which bounds peak
-        memory. Default is 500000.
-
-    Returns
-    -------
-    query_nodes : numpy.ndarray
-        Query nodes that have a neighbor in another component.
-    hit_nodes : numpy.ndarray
-        Nearest such neighbor for each returned query node.
-    hit_dists : numpy.ndarray
-        Distance to that neighbor.
-    """
-    cid = graph.node_component_id
-    n_ids = len(graph.node_xyz)
-    k = min(k, n_ids)
-
-    # Set progress bar
+    # Bound memory by discarding each neighbor matrix before the next query.
+    k = min(k, len(graph.node_xyz))
     chunks = range(0, len(query_nodes), chunk_size)
     if graph.verbose and len(chunks) > 1:
         chunks = tqdm(chunks, desc="Filter Doubles")
 
-    # Search KD-Tree
-    out_query, out_hit, out_dist = list(), list(), list()
+    hits = []
     for start in chunks:
-        # Query k nearest neighbors within radius
-        nodes = query_nodes[start : start + chunk_size]
-        dists, idxs = graph.kdtree.query(
-            graph.node_xyz[nodes],
-            k=k,
-            distance_upper_bound=np.nextafter(radius, np.inf),
-            workers=-1,
-        )
-        dists = dists.reshape(len(nodes), k)
-        idxs = idxs.reshape(len(nodes), k)
+        stop = start + chunk_size
+        nodes = query_nodes[start:stop]
+        matches, unresolved = _query_other_components(graph, nodes, radius, k)
+        hits.append(matches)
 
-        # Missing neighbors are reported as index n_ids with distance inf
-        is_found = idxs < n_ids
-        idxs_safe = np.minimum(idxs, n_ids - 1)
-        is_other = is_found & (cid[idxs_safe] != cid[nodes][:, None])
-
-        # Nearest neighbor in another component (neighbors are sorted)
-        has_other = is_other.any(axis=1)
-        rows = np.flatnonzero(has_other)
-        cols = is_other[rows].argmax(axis=1)
-        out_query.append(nodes[rows])
-        out_hit.append(idxs[rows, cols])
-        out_dist.append(dists[rows, cols])
-
-        # Exact fallback for nodes whose k neighbors were all in their own
-        # component while more may exist within the radius
-        for i in np.flatnonzero(~has_other & is_found[:, -1]):
-            result = _nearest_other_component_exact(graph, nodes[i], radius)
+        # A full row of same-component neighbors can hide a valid match.
+        for node in unresolved:
+            result = _nearest_other_component_exact(graph, node, radius)
             if result is not None:
-                out_query.append(nodes[i : i + 1])
-                out_hit.append(result[0])
-                out_dist.append(result[1])
+                hits.append(([node], *result))
 
-    return (
-        np.concatenate(out_query),
-        np.concatenate(out_hit),
-        np.concatenate(out_dist),
+    return tuple(np.concatenate(column) for column in zip(*hits))
+
+
+def _query_other_components(graph, nodes, radius, k):
+    """Return nearest cross-component hits and IDs needing a wider query."""
+    dists, idxs = graph.kdtree.query(
+        graph.node_xyz[nodes],
+        k=k,
+        distance_upper_bound=np.nextafter(radius, np.inf),
+        workers=-1,
     )
+    dists = dists.reshape(len(nodes), k)
+    idxs = idxs.reshape(len(nodes), k)
+
+    # Replace the KD-tree's out-of-bounds sentinel in place before indexing.
+    cid = graph.node_component_id
+    found = idxs < len(cid)
+    idxs[~found] = 0
+    other = found & (cid[idxs] != cid[nodes, None])
+
+    # Each row is sorted by distance, so the first match is the closest.
+    matched = other.any(axis=1)
+    rows = np.flatnonzero(matched)
+    cols = other.argmax(axis=1)[rows]
+    unresolved = nodes[~matched & found[:, -1]] if k < len(cid) else ()
+    return (nodes[rows], idxs[rows, cols], dists[rows, cols]), unresolved
 
 
 def _nearest_other_component_exact(graph, node, radius):
-    """
-    Finds the nearest node to "node" in another component within "radius"
-    using a ball query, see "nearest_other_component".
-
-    Returns
-    -------
-    Tuple[numpy.ndarray] or None
-        Length-1 arrays (hit node, distance), or None if no such node.
-    """
+    """Return singleton neighbor and distance arrays, or None on a miss."""
     xyz = graph.node_xyz
     idxs = np.array(graph.kdtree.query_ball_point(xyz[node], radius), int)
     idxs = idxs[graph.node_component_id[idxs] != graph.node_component_id[node]]
@@ -371,39 +177,14 @@ def _nearest_other_component_exact(graph, node, radius):
 
     dists = np.linalg.norm(xyz[idxs].astype(np.float64) - xyz[node], axis=1)
     j = np.argmin(dists)
-    return idxs[j : j + 1], dists[j : j + 1]
+    return idxs[[j]], dists[[j]]
 
 
 def is_double(graph, labels, sizes, query_nodes, hit_nodes, hit_dists):
-    """
-    Determines which components are doubles of another component.
+    """Flag fragments with >10 nodes projecting onto one other component.
 
-    A component is a double if more than 10 of its nodes project onto the
-    same other component and either
-        (i) more than 60% of its nodes do so with a standard deviation of
-            the projection distance below 2, or
-        (ii) more than 80% of its nodes do so with a standard deviation
-             below 2.5.
-
-    Parameters
-    ----------
-    graph : SkeletonGraph
-        Graph to be searched.
-    labels : numpy.ndarray
-        Component index of each node, see "component_labels".
-    sizes : numpy.ndarray
-        Number of nodes in each component.
-    query_nodes : numpy.ndarray
-        Nodes that were projected onto another component.
-    hit_nodes : numpy.ndarray
-        Node in another component that each query node projected onto.
-    hit_dists : numpy.ndarray
-        Projection distance for each query node.
-
-    Returns
-    -------
-    numpy.ndarray
-        Boolean array indexed by component index.
+    Require either >60% coverage with distance std <2 µm, or >80% coverage
+    with distance std <2.5 µm. The result is indexed by component label.
     """
     # Nothing projected onto another component
     if len(query_nodes) == 0:
@@ -437,160 +218,55 @@ def is_double(graph, labels, sizes, query_nodes, hit_nodes, hit_dists):
 
 # --- Miscellaneous ---
 def closest_pair(pts1, pts2):
-    """
-    Find the indices of the closest pair of points between two point sets.
-
-    Parameters
-    ----------
-    pts1 : numpy.ndarray
-        First set of points with shape (N, D).
-    pts2 : numpy.ndarray
-        Second set of points with shape (M, N).
-
-    Returns
-    -------
-    (i, j) : Tuple[int]
-        Indices such that "pts1[i]" and "pts2[j]" are the closest pair of
-        points between the two sets.
-    """
+    """Return indices of the closest points in two (N, D) point arrays."""
     diff = pts1[:, None, :] - pts2[None, :, :]
     dists_sq = np.sum(diff**2, axis=2)
     return np.unravel_index(np.argmin(dists_sq), dists_sq.shape)
 
 
-def compute_svd(pts):
-    """
-    Compute singular value decomposition (svd) of an NxD array where N is the
-    number of points and D is the dimension of the space.
-
-    Parameters
-    ----------
-    pts : numpy.ndarray
-        Array containing data points.
-
-    Returns
-    -------
-    numpy.ndarry
-        Unitary matrix having left singular vectors as columns. Of shape
-        (N, N) or (N, min(N, D)), depending on full_matrices.
-    numpy.ndarray
-        Singular values, sorted in non-increasing order. Of shape (K,), with
-        K = min(N, D).
-    numpy.ndarray
-        Unitary matrix having right singular vectors as rows. Of shape (D, D)
-        or (K, D) depending on full_matrices.
-    """
-    return svd(pts - np.mean(pts, axis=0))
+def compute_svd(pts, full_matrices=True):
+    """Return the SVD of the column-centered point coordinates."""
+    return svd(pts - np.mean(pts, axis=0), full_matrices=full_matrices)
 
 
 def make_digital_line(p1, p2):
-    """
-    Generates integer voxel coordinates along a 3D line between p1 and p2.
-
-    Parameters
-    ----------
-    p1 : Tuple[int]
-        Start coordinate of line.
-    p2 : Tuple[int]
-        End coordinate of line.
-
-    Returns
-    -------
-    line : numpy.ndarray
-        Voxel coordinates representing the straight line between p1 and p2.
-    """
-    # Convert coordinates to arrays
-    p1 = np.array(p1, dtype=int)
-    p2 = np.array(p2, dtype=int)
-
-    # Determine number of points
-    diff = p2 - p1
-    n = np.max(np.abs(diff))
-    if n == 0:
-        return p1[None, :]
-
-    # Generate line
-    t = np.linspace(0, 1, n + 1)
-    line = np.round(p1 + np.outer(t, diff)).astype(int)
-    return line
+    """Return integer voxels along the segment, including both endpoints."""
+    start = np.asarray(p1, dtype=int)
+    delta = np.asarray(p2, dtype=int) - start
+    t = np.linspace(0, 1, np.abs(delta).max() + 1)
+    return np.rint(start + t[:, None] * delta).astype(int)
 
 
 def make_digital_lines(p1s, p2s):
-    """
-    Vectorized version of "make_digital_line" for many segments at once.
-    Produces exactly the voxels that calling make_digital_line(p1, p2) for
-    each pair and concatenating would, including the numpy.linspace
-    parameterization (t_k = k * (1 / n), t_n = 1).
+    """Rasterize pairs of (N, 3) endpoints into one array of voxels.
 
-    Parameters
-    ----------
-    p1s : ArrayLike
-        Start coordinates with shape (n_segments, 3).
-    p2s : ArrayLike
-        End coordinates with shape (n_segments, 3).
-
-    Returns
-    -------
-    numpy.ndarray
-        Voxel coordinates of all segments, shape (n_voxels, 3).
+    Each segment uses the same rounding as make_digital_line, including
+    both endpoints and one voxel for a zero-length segment.
     """
     p1s = np.asarray(p1s, dtype=int).reshape(-1, 3)
     p2s = np.asarray(p2s, dtype=int).reshape(-1, 3)
-    if len(p1s) == 0:
-        return np.zeros((0, 3), dtype=int)
 
+    # Index each voxel by segment and position along that segment.
     diffs = p2s - p1s
     n = np.max(np.abs(diffs), axis=1)
     counts = n + 1
     seg = np.repeat(np.arange(len(p1s)), counts)
     k = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
 
-    n_seg = n[seg]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        t = k * (1.0 / n_seg)
-    t[k == n_seg] = 1.0
+    # Match linspace rounding and include the exact endpoint.
+    t = k * (1.0 / np.maximum(n, 1))[seg]
+    t[k == n[seg]] = 1.0
     return np.round(p1s[seg] + t[:, None] * diffs[seg]).astype(int)
 
 
 def make_line(p1, p2, n_steps):
-    """
-    Generates a series of points representing a straight line between two 3D
-    coordinates.
-
-    Parameters
-    ----------
-    p1 : Tuple[float]
-        Start coordinate of line.
-    p2 : Tuple[float]
-        End coordinate of line.
-    n_steps : int
-        Number of steps to interpolate between the two coordinates.
-
-    Returns
-    -------
-    numpy.ndarray
-        Coordinates representing the straight line between p1 and p2.
-    """
-    p1 = np.array(p1)
-    p2 = np.array(p2)
-    t_steps = np.linspace(0, 1, n_steps)
-    return np.array([(1 - t) * p1 + t * p2 for t in t_steps], dtype=int)
+    """Sample n_steps points between the endpoints and truncate to integers."""
+    t = np.linspace(0, 1, n_steps)[:, None]
+    return ((1 - t) * p1 + t * p2).astype(int)
 
 
 def make_voxels_connected(voxels):
-    """
-    Makes a list of voxels that form a discrete curve 27-connected.
-
-    Parameters
-    ----------
-    voxels : List[Tuple[int]]
-        List of voxel coordinates that form a discrete path.
-
-    Returns
-    -------
-    voxels_out : numpy.ndarray
-        List of voxels that is 27-connected.
-    """
+    """Fill gaps in a voxel path without repeating shared endpoints."""
     voxels = np.asarray(voxels, dtype=int)
     voxels_out = []
     for a, b in zip(voxels[:-1], voxels[1:]):
@@ -602,43 +278,12 @@ def make_voxels_connected(voxels):
 
 
 def midpoint(pt1, pt2):
-    """
-    Computes the midpoint between the two given points.
-
-    Parameters
-    ----------
-    pt1 : numpy.ndarray
-        N-dimensional coordinate.
-    pt2 : numpy.ndarray
-        N-dimensional coordinate.
-
-    Returns
-    -------
-    numpy.ndarray
-        Midpoint of "pt1" and "pt2".
-    """
+    """Return the midpoint of two coordinates."""
     return np.mean([pt1, pt2], axis=0)
 
 
 def nearest_neighbor(pts, query_pt, return_index=False):
-    """
-    Finds the nearest neighbor in a list of 3D coordinates to a given target
-    coordinate.
-
-    Parameters
-    ----------
-    pts : numpy.ndarray
-        3D coordinates to search for the nearest neighbor.
-    query_pt : numpy.ndarray
-        3D coordinate to query.
-    return_index : bool, optional
-        Indication of whether to return the index of the nearest neighbor.
-
-    Returns
-    -------
-    best_pt : Tuple[float]
-        Nearest neighbor in a list of 3D coordiantes to a given target.
-    """
+    """Return the closest point to query_pt, or its index."""
     pts = np.asarray(pts)
     dists = np.linalg.norm(pts - query_pt, axis=1)
     idx = np.argmin(dists)
@@ -646,28 +291,14 @@ def nearest_neighbor(pts, query_pt, return_index=False):
 
 
 def tangent(pts):
-    """
-    Computes the tangent vector at a given point or along a curve defined by
-    an array of points.
-
-    Parameters
-    ----------
-    pts : numpy.ndarray
-        Array containing either two coordinates or an arbitrary number of
-        defining a curve.
-
-    Returns
-    -------
-    numpy.ndarray
-        Tangent vector at the specified point or along the curve.
-    """
+    """Orient the principal tangent from the first point to the last."""
     if len(pts) == 1:
-        tangent_vec = np.zeros((3))
-    elif len(pts) == 2:
+        return np.zeros(3)
+    if len(pts) == 2:
         tangent_vec = (pts[1] - pts[0]) / (euclidean(pts[1], pts[0]) + 1e-5)
     else:
-        _, _, VT = compute_svd(pts)
-        tangent_vec = VT[0]
+        _, _, vh = compute_svd(pts, full_matrices=False)
+        tangent_vec = vh[0]
         if np.dot(tangent_vec, tangent([pts[0], pts[-1]])) < 0:
             tangent_vec *= -1
     return tangent_vec / (np.linalg.norm(tangent_vec) + 1e-5)

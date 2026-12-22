@@ -18,13 +18,12 @@ import numpy as np
 import torch
 from scipy.interpolate import splev, splprep
 
-from arborist.data.datasets import build_tree_sample
 from arborist.skeleton_graph import SkeletonGraph
-from arborist.utils.graph_utils import topological_decomposition
 from neuron_proofreader.machine_learning.image_dataloader import (
     ProposalPatchLoader,
 )
 from neuron_proofreader.utils import geometry_util, img_util
+from neuron_proofreader.utils.graph_util import subgraph_to_tree_sample
 from neuron_proofreader.utils.ml_util import TensorDict
 
 
@@ -222,7 +221,9 @@ def spline_bridge(graph, i, j, spacing, context=16.0):
 
     u_i, u_j = u[idx_i], u[idx_j]
     u_mid = 0.5 * (u_i + u_j)
-    n_half = max(1, int(round(0.5 * (u_j - u_i) / spacing))) if spacing > 0 else 1
+    n_half = (
+        max(1, int(round(0.5 * (u_j - u_i) / spacing))) if spacing > 0 else 1
+    )
 
     def sample(u_from, u_to, endpoint_xyz):
         us = np.linspace(u_from, u_to, n_half + 1)[1:]
@@ -240,7 +241,11 @@ def _linear_bridge(xyz_i, xyz_j, spacing):
     xyz_i = np.asarray(xyz_i, dtype=float)
     xyz_j = np.asarray(xyz_j, dtype=float)
     root = 0.5 * (xyz_i + xyz_j)
-    return root, bridge_points(root, xyz_i, spacing), bridge_points(root, xyz_j, spacing)
+    return (
+        root,
+        bridge_points(root, xyz_i, spacing),
+        bridge_points(root, xyz_j, spacing),
+    )
 
 
 def proposal_rooted_subgraph(
@@ -289,7 +294,9 @@ def proposal_rooted_subgraph(
         return float(radius_feats[node]) if radius_feats is not None else 1.0
 
     if bridge_mode == "spline":
-        center, pts_i, pts_j = spline_bridge(graph, i, j, spacing, spline_context)
+        center, pts_i, pts_j = spline_bridge(
+            graph, i, j, spacing, spline_context
+        )
     else:
         center, pts_i, pts_j = _linear_bridge(
             graph.node_xyz[i], graph.node_xyz[j], spacing
@@ -320,9 +327,7 @@ def proposal_rooted_subgraph(
     queue = [(i, start_dist[i]), (j, start_dist[j])]
     while queue:
         u, dist_u = queue.pop()
-        # rustworkx returns neighbors in an order that changes between calls,
-        # which would make the subgraph's node numbering, and so the curve
-        # decomposition fed to the model, differ from one extraction to the next.
+        # Sort neighbors for deterministic node IDs and curve decomposition.
         for v in sorted(graph.neighbors(u)):
             dist_v = dist_u + graph.dist(u, v)
             if v not in visited and dist_v < depth:
@@ -334,7 +339,9 @@ def proposal_rooted_subgraph(
                 queue.append((v, dist_v))
                 visited.add(v)
 
-    subgraph.node_xyz = np.array(xyz_list, dtype=np.asarray(graph.node_xyz).dtype)
+    subgraph.node_xyz = np.array(
+        xyz_list, dtype=np.asarray(graph.node_xyz).dtype
+    )
     subgraph.node_feats = {"radius": np.array(radius_list, dtype=float)}
     return subgraph, (node_mapping[i], node_mapping[j])
 
@@ -389,9 +396,13 @@ class ProposalTreeFeatureExtractor:
             "node_spacing": self.node_spacing,
             "bridge_mode": self.bridge_mode,
             "spline_context": self.spline_context,
-            "transform": type(self.transform).__name__ if self.transform else None,
+            "transform": (
+                type(self.transform).__name__ if self.transform else None
+            ),
             "graph_transform": (
-                type(self.graph_transform).__name__ if self.graph_transform else None
+                type(self.graph_transform).__name__
+                if self.graph_transform
+                else None
             ),
         }
 
@@ -421,21 +432,10 @@ class ProposalTreeFeatureExtractor:
         )
         if self.graph_transform:
             subgraph.node_xyz = self.graph_transform(subgraph.node_xyz)
-        _, paths, topo_edge_index = topological_decomposition(subgraph)
 
-        curves = []
-        for path in paths:
-            xyz = subgraph.node_xyz[path].copy()
-            xyz -= xyz[0]
-            xyz[-1:0:-1] -= xyz[-2::-1]
-            if len(xyz) < self.min_curve_len:
-                pad = np.zeros(
-                    (self.min_curve_len - len(xyz), 3), dtype=xyz.dtype
-                )
-                xyz = np.concatenate([xyz, pad], axis=0)
-            curves.append(xyz)
-
-        sample = build_tree_sample(curves, topo_edge_index)
+        sample = subgraph_to_tree_sample(
+            subgraph, root=0, min_curve_len=self.min_curve_len
+        )
         sample.proposal_length = float(graph.dist(*tuple(proposal)))
         return sample
 
@@ -466,10 +466,13 @@ class HeteroGraphData(HeteroData):
         self.n_branches = len(subgraph.pg_edges)
 
         proposals = list(self.idxs_proposals.id_to_idx)
-        self.x_img = torch.from_numpy(np.stack([patches[p] for p in proposals]))
+        self.x_img = torch.from_numpy(
+            np.stack([patches[p] for p in proposals])
+        )
         self.tree_samples = [tree_samples[p] for p in proposals]
         self["proposal"].y = torch.tensor(
-            [[p in subgraph.gt_accepts] for p in proposals], dtype=torch.float32
+            [[p in subgraph.gt_accepts] for p in proposals],
+            dtype=torch.float32,
         )
 
         b2p = [
@@ -487,7 +490,9 @@ class HeteroGraphData(HeteroData):
             ("branch", "to", "branch"),
         )
         self.set_edge_index(b2p, ("branch", "to", "proposal"))
-        self.set_edge_index([e[::-1] for e in b2p], ("proposal", "to", "branch"))
+        self.set_edge_index(
+            [e[::-1] for e in b2p], ("proposal", "to", "branch")
+        )
 
     def get_inputs(self):
         return TensorDict(
@@ -532,7 +537,9 @@ class HeteroGraphData(HeteroData):
 
     def set_edge_index(self, edge_index, edge_type):
         if edge_index:
-            edge_index = torch.tensor(edge_index, dtype=torch.long).t().contiguous()
+            edge_index = (
+                torch.tensor(edge_index, dtype=torch.long).t().contiguous()
+            )
         else:
             edge_index = torch.empty((2, 0), dtype=torch.long)
         self[edge_type].edge_index = edge_index
