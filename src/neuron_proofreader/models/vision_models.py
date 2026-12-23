@@ -4,17 +4,16 @@ Created on Thu July 2 13:00:00 2026
 @author: Anna Grim
 @email: anna.grim@alleninstitute.org
 
-Code for vision models that perform image classification tasks within
-NeuronProofreader pipelines.
-
+Convolutional classifiers and image encoders for 3D proofreading patches.
 """
 
 from functools import partial
-
 import json
-import os
+from pathlib import Path
+from typing import Sequence
+
 import torch
-import torch.nn as nn
+from torch import nn
 import torch.nn.functional as F
 
 from neuron_proofreader.utils.ml_util import FeedForwardNet
@@ -22,14 +21,43 @@ from neuron_proofreader.utils.ml_util import FeedForwardNet
 BLOCK_REGISTRY = {}
 
 
-# --- Convolutional Neural Networks ---
-class CNN3D(nn.Module):
-    """
-    Convolutional neural network for 3D images.
-    """
+class VisionModel(nn.Module):
+    """Checkpoint I/O shared by CNN3D and ResNet3D18."""
 
-    # Bumped when a change alters what an existing saved config means; see
-    # upgrade_config for how older configs are mapped onto the current one.
+    def save(self, path):
+        """Save model configuration and weights together."""
+        torch.save(
+            {"config": self.config, "state_dict": self.state_dict()}, path
+        )
+
+    @classmethod
+    def load(cls, path, map_location=None, config=None):
+        """Restore a checkpoint or a raw state dict with a separate config.
+
+        For raw weights, pass a dict or JSON path. By default, look for
+        model_config.json one directory above the checkpoint directory.
+        """
+        weights = torch.load(
+            path, map_location=map_location, weights_only=True
+        )
+        if "config" in weights:
+            config = weights["config"]
+            weights = weights["state_dict"]
+        else:
+            if config is None:
+                config = Path(path).parent.parent / "model_config.json"
+            if isinstance(config, (str, Path)):
+                config = json.loads(Path(config).read_text())
+
+        model = cls.from_config(config)
+        model.load_state_dict(weights)
+        return model
+
+
+# --- CNN3D: multi-scale center and max pooling ---
+class CNN3D(VisionModel):
+    """Group-normalized 3D CNN with optional residual blocks and readout."""
+
     ARCH_VERSION = 2
 
     def __init__(
@@ -51,10 +79,10 @@ class CNN3D(nn.Module):
         use_double=True,
         use_output_head=True,
     ):
-        # Call parent class
-        nn.Module.__init__(self)
+        """Build the convolutional stages, spatial pools and output head."""
+        super().__init__()
 
-        # Set block type
+        # Resolve the block constructor and its serializable name.
         if isinstance(block_type, str):
             block_name = block_type
             block_type = BLOCK_REGISTRY[block_name]
@@ -62,7 +90,6 @@ class CNN3D(nn.Module):
             block_type = block_type or ConvBlock3D
             block_name = self._block_name(block_type)
 
-        # Save model config
         self.config = {
             "input_shape": tuple(input_shape),
             "arch_version": self.ARCH_VERSION,
@@ -82,7 +109,7 @@ class CNN3D(nn.Module):
             "use_output_head": use_output_head,
         }
 
-        # Encoder
+        # Collect the intermediate maps used by the multi-scale readout.
         self.drop = nn.Dropout(dropout)
         self.encode = Encoder3D(
             input_shape[0],
@@ -92,10 +119,8 @@ class CNN3D(nn.Module):
             channel_multiplier=channel_multiplier,
             max_channels=max_channels,
             num_single_blocks=num_single_blocks,
-            use_double=use_double,
         )
 
-        # Output
         self.pool_stage_idxs = pool_stage_idxs
         stage_channels = [
             self.encode.blocks[i].out_channels for i in pool_stage_idxs
@@ -109,16 +134,16 @@ class CNN3D(nn.Module):
             ]
         )
 
-        total_dim = sum(c * 2 for c in stage_channels)
-        self.feature_dim = total_dim
+        # Each stage contributes both center-weighted and max features.
+        self.feature_dim = 2 * sum(stage_channels)
         if not use_output_head:
             # Return raw pooled features; the caller owns the projection
             self.output = nn.Identity()
         elif output_hidden_dim is None:
-            self.output = FeedForwardNet(total_dim, output_dim, 3)
+            self.output = FeedForwardNet(self.feature_dim, output_dim, 3)
         else:
             self.output = nn.Sequential(
-                nn.Linear(total_dim, output_hidden_dim),
+                nn.Linear(self.feature_dim, output_hidden_dim),
                 nn.GELU(),
                 nn.Dropout(dropout),
                 nn.Linear(output_hidden_dim, output_dim),
@@ -141,141 +166,203 @@ class CNN3D(nn.Module):
             f"saved/reloaded from config. Add it to BLOCK_REGISTRY first."
         )
 
-    def save(self, path):
-        """
-        Saves config (architecture hyperparameters) and weights together.
-
-        Parameters
-        ----------
-        path : str
-            Destination path, e.g. "model.pt".
-        """
-        torch.save(
-            {"config": self.config, "state_dict": self.state_dict()}, path
-        )
-
     @classmethod
-    def load(cls, path, map_location=None, config=None):
-        """
-        Reconstructs a CNN3D from a checkpoint.
-
-        Supports two formats:
-        - Dict with "config" and "state_dict" keys (saved via `save()`).
-        - Raw state_dict (OrderedDict). In this case `config` must be provided
-          as a dict of constructor kwargs, or as a path to a model_config.json.
-
-        Parameters
-        ----------
-        path : str
-            Path to a checkpoint written by `save` or a raw state_dict.
-        map_location : str or torch.device, optional
-            Passed through to `torch.load`.
-        config : dict or str, optional
-            Constructor kwargs (or path to model_config.json) used when the
-            checkpoint is a raw state_dict with no embedded config.
-
-        Returns
-        -------
-        CNN3D
-            Model with architecture and weights matching the checkpoint.
-        """
-        ckpt = torch.load(path, map_location=map_location)
-        if isinstance(ckpt, dict) and "config" in ckpt:
-            model = cls(**cls.upgrade_config(ckpt["config"]))
-            model.load_state_dict(ckpt["state_dict"])
-        else:
-            if config is None:
-                config_path = os.path.join(
-                    os.path.dirname(os.path.dirname(path)), "model_config.json"
-                )
-                with open(config_path) as f:
-                    config = json.load(f)
-            elif isinstance(config, str):
-                with open(config) as f:
-                    config = json.load(f)
-            model = cls(**cls.upgrade_config(config))
-            model.load_state_dict(ckpt)
-        return model
+    def from_config(cls, config):
+        """Reconstruct a CNN from its current or version-1 settings."""
+        return cls(**cls.upgrade_config(config))
 
     @classmethod
     def upgrade_config(cls, config):
-        """
-        Maps a config saved by an older CNN3D onto the current constructor so
-        the checkpoint reconstructs the architecture it was trained with.
-
-        arch_version 1 (no "arch_version" key): num_single_blocks was off by
-        one (n meant n + 1 single blocks) and max_channels defaulted to 256.
-
-        Parameters
-        ----------
-        config : dict
-            Constructor kwargs as saved in a checkpoint. May contain extra
-            keys (e.g. from a model that wraps CNN3D), which pass through.
-
-        Returns
-        -------
-        dict
-            Upgraded copy of config.
-        """
+        """Account for the extra single block and wider cap in version 1."""
         config = dict(config)
         if config.get("arch_version", 1) < 2:
-            config["num_single_blocks"] = config.get("num_single_blocks", 2) + 1
+            config["num_single_blocks"] = (
+                config.get("num_single_blocks", 2) + 1
+            )
             config.setdefault("max_channels", 256)
             config["arch_version"] = 2
         return config
 
     @staticmethod
     def init_weights(m):
-        """
-        Initializes the weights and biases of a given PyTorch layer.
-
-        Parameters
-        ----------
-        m : nn.Module
-            PyTorch layer or module.
-        """
-        if isinstance(m, nn.Conv3d):
+        """Use Xavier weights for both convolutions and linear layers."""
+        if isinstance(m, (nn.Conv3d, nn.Linear)):
             nn.init.xavier_normal_(m.weight)
             if m.bias is not None:
-                nn.init.constant_(m.bias, 0)
-        elif isinstance(m, nn.Linear):
-            nn.init.xavier_normal_(m.weight)
-            if m.bias is not None:
-                nn.init.constant_(m.bias, 0)
+                nn.init.zeros_(m.bias)
         elif isinstance(m, nn.GroupNorm):
-            nn.init.constant_(m.weight, 1)
-            nn.init.constant_(m.bias, 0)
+            nn.init.ones_(m.weight)
+            nn.init.zeros_(m.bias)
+
+    def pool_features(self, stages):
+        """Pool a single encoder pass for classification or task fusion."""
+        features = [
+            pool.with_max(stages[idx])
+            for idx, pool in zip(self.pool_stage_idxs, self.center_pools)
+        ]
+        return self.drop(torch.cat(features, dim=1))
 
     def forward(self, x):
-        """
-        Passes the given input through this neural network.
-
-        Parameters
-        ----------
-        x : torch.Tensor
-            Input vector of features.
-
-        Returns
-        -------
-        x : torch.Tensor
-            Output of the neural network.
-        """
-        stages = self.encode(x)
-        feats = []
-        for idx, pool in zip(self.pool_stage_idxs, self.center_pools):
-            s = stages[idx]
-            center = pool(s)
-            mx = F.adaptive_max_pool3d(s, 1).flatten(1)
-            feats.append(torch.cat([center, mx], dim=1))
-        x = torch.cat(feats, dim=1)
-        x = self.drop(x)
-        return self.output(x)
+        """Return logits, or pooled features when the head is disabled."""
+        return self.output(self.pool_features(self.encode(x)))
 
 
+# --- ResNet-18: strided residual stages and global average pooling ---
+class ResNet3D18(VisionModel):
+    """3D ResNet-18 with a binary head or global-average-pooled features.
+
+    The input shape is (channels, depth, height, width). Set include_head
+    to False for a (batch, feature_dim) encoder instead of (batch, 1) logits.
+    """
+
+    def __init__(
+        self,
+        input_shape: Sequence[int] = (2, 96, 96, 96),
+        channels: Sequence[int] = (64, 128, 256, 512),
+        layers: Sequence[int] = (2, 2, 2, 2),
+        dropout: float = 0.1,
+        include_head: bool = True,
+    ):
+        """Build one residual stage per channel width and block count."""
+        super().__init__()
+        if not channels or len(channels) != len(layers) or min(layers) < 1:
+            raise ValueError("Each channel width needs a positive block count")
+        self.feature_dim = channels[-1]
+        self.config = {
+            "model_type": "resnet3d",
+            "input_shape": list(input_shape),
+            "channels": list(channels),
+            "layers": list(layers),
+            "dropout": dropout,
+        }
+
+        # Reduce spatial resolution before the residual stages.
+        self.stem = nn.Sequential(
+            _conv3d(input_shape[0], channels[0], kernel_size=7, stride=2),
+            nn.BatchNorm3d(channels[0]),
+            nn.ReLU(inplace=True),
+            nn.MaxPool3d(kernel_size=3, stride=2, padding=1),
+        )
+
+        # Downsample at the first block of each subsequent stage.
+        stages = []
+        in_ch = channels[0]
+        for i, (out_ch, count) in enumerate(zip(channels, layers)):
+            first = _BasicBlock3D(in_ch, out_ch, stride=1 if i == 0 else 2)
+            rest = [_BasicBlock3D(out_ch, out_ch) for _ in range(count - 1)]
+            stages.append(nn.Sequential(first, *rest))
+            in_ch = out_ch
+        self.stages = nn.Sequential(*stages)
+
+        # Pool features with or without a binary readout.
+        if include_head:
+            self.head = nn.Sequential(
+                nn.AdaptiveAvgPool3d(1),
+                nn.Flatten(1),
+                nn.Dropout(dropout),
+                nn.Linear(self.feature_dim, 1),
+            )
+        else:
+            self.config["include_head"] = False
+            self.head = None
+        self._init_weights()
+
+    def _init_weights(self):
+        """Initialize convolutions, batch normalization and binary readout."""
+        for layer in self.modules():
+            if isinstance(layer, nn.Conv3d):
+                nn.init.kaiming_normal_(
+                    layer.weight, mode="fan_out", nonlinearity="relu"
+                )
+            elif isinstance(layer, nn.BatchNorm3d):
+                nn.init.ones_(layer.weight)
+                nn.init.zeros_(layer.bias)
+            elif isinstance(layer, nn.Linear):
+                nn.init.normal_(layer.weight, std=0.01)
+                nn.init.zeros_(layer.bias)
+
+    @classmethod
+    def from_config(cls, config):
+        """Reconstruct a classifier or encoder from its checkpoint config."""
+        kwargs = dict(config)
+        if kwargs.pop("model_type") != "resnet3d":
+            raise ValueError("Expected a resnet3d checkpoint")
+        return cls(**kwargs)
+
+    def load_classifier_weights(self, state_dict, readout: nn.Linear):
+        """Warm-start a headless encoder and separate binary readout."""
+        if self.head is not None:
+            raise ValueError("Separate readout requires include_head=False")
+        backbone = {
+            k: v for k, v in state_dict.items() if not k.startswith("head.")
+        }
+        self.load_state_dict(backbone)
+        readout.load_state_dict(
+            {
+                "weight": state_dict["head.3.weight"],
+                "bias": state_dict["head.3.bias"],
+            }
+        )
+
+    def encode(self, img: torch.Tensor) -> torch.Tensor:
+        """Return global features before classifier dropout."""
+        return F.adaptive_avg_pool3d(self.stages(self.stem(img)), 1).flatten(1)
+
+    def forward(self, img: torch.Tensor) -> torch.Tensor:
+        """Return one logit per patch or its pooled embedding."""
+        if self.head is None:
+            return self.encode(img)
+        return self.head(self.stages(self.stem(img)))
+
+
+# --- Shared convolution and residual paths ---
+def _conv3d(in_channels, out_channels, kernel_size=3, stride=1):
+    """Use centered padding and leave the bias to normalization."""
+    return nn.Conv3d(
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride=stride,
+        padding=kernel_size // 2,
+        bias=False,
+    )
+
+
+def _shortcut(in_channels, out_channels, stride=1, *, batch_norm=False):
+    """Project a residual only when channel count or resolution changes."""
+    if stride == 1 and in_channels == out_channels:
+        return nn.Identity()
+    projection = _conv3d(
+        in_channels, out_channels, kernel_size=1, stride=stride
+    )
+    if batch_norm:
+        return nn.Sequential(projection, nn.BatchNorm3d(out_channels))
+    return projection
+
+
+class _BasicBlock3D(nn.Module):
+    """Two 3x3x3 convolutions and a shape-matched residual connection."""
+
+    def __init__(self, in_ch: int, out_ch: int, stride: int = 1):
+        """Downsample both paths at the start of a new stage."""
+        super().__init__()
+        self.conv1 = _conv3d(in_ch, out_ch, stride=stride)
+        self.bn1 = nn.BatchNorm3d(out_ch)
+        self.conv2 = _conv3d(out_ch, out_ch)
+        self.bn2 = nn.BatchNorm3d(out_ch)
+        self.relu = nn.ReLU(inplace=True)
+        self.shortcut = _shortcut(in_ch, out_ch, stride, batch_norm=True)
+
+    def forward(self, img):
+        """Add the shortcut before the final activation."""
+        out = self.relu(self.bn1(self.conv1(img)))
+        out = self.bn2(self.conv2(out))
+        return self.relu(out + self.shortcut(img))
+
+
+# --- CNN3D stages ---
 class Encoder3D(nn.Module):
-    """
-    Sequence of convolution blocks with growing (capped) channel width.
-    """
+    """Return every CNN stage for multi-scale pooling."""
 
     def __init__(
         self,
@@ -286,55 +373,24 @@ class Encoder3D(nn.Module):
         channel_multiplier=2,
         max_channels=128,
         num_single_blocks=2,
-        stem_depth=0,
-        stem_dilations=None,
-        use_double=True,
     ):
-        """
-        Instantiates an Encoder3D object.
-
-        Parameters
-        ----------
-        in_channels : int
-            Number of channels input to the first block.
-        out_channels : int
-            Number of channels output by the first block.
-        depth : int
-            Number of conv blocks in the encoder.
-        channel_multiplier : float, optional
-            Multiplicative channel growth factor per layer. Default is 2.
-        max_channels : int, optional
-            Cap on channel growth across layers. Default is 128.
-        num_single_blocks : int, optional
-            Number of leading blocks that use a single convolution; the rest
-            use double convolution. Default is 2.
-        use_double : bool, optional
-            True if blocks use double convolution. Default is True.
-        """
-        # Call parent class
+        """Grow channel width up to the cap after each pooling step."""
         super().__init__()
-
-        # Create convolutional blocks
-        blocks = list()
         block_type = block_type or ConvBlock3D
+        self.blocks = nn.ModuleList()
         for i in range(depth):
-            # Add block
-            use_double_i = i >= num_single_blocks
             block = block_type(
-                in_channels, out_channels, use_double=use_double_i
+                in_channels, out_channels, use_double=i >= num_single_blocks
             )
-            blocks.append(block)
-
-            # Update channel dimensions
+            self.blocks.append(block)
             in_channels = block.out_channels
             out_channels = int(
                 min(out_channels * channel_multiplier, max_channels)
             )
-
-        self.blocks = nn.ModuleList(blocks)
         self.out_channels = self.blocks[-1].out_channels
 
     def forward(self, x):
+        """Return stage outputs in increasing depth order."""
         stages = []
         for block in self.blocks:
             x = block(x)
@@ -342,7 +398,6 @@ class Encoder3D(nn.Module):
         return stages
 
 
-# --- Convolutional Blocks ---
 class ConvUnit3D(nn.Sequential):
     """
     Conv -> GroupNorm -> (optional) GELU
@@ -356,20 +411,12 @@ class ConvUnit3D(nn.Sequential):
         activation=True,
         max_groups=8,
     ):
-        # Initializations
-        padding = kernel_size // 2
+        """Construct one normalized convolution with optional activation."""
         n_groups = self.get_num_groups(out_channels, max_groups)
         layers = [
-            nn.Conv3d(
-                in_channels,
-                out_channels,
-                kernel_size,
-                padding=padding,
-                bias=False,
-            ),
+            _conv3d(in_channels, out_channels, kernel_size),
             nn.GroupNorm(n_groups, out_channels),
         ]
-
         if activation:
             layers.append(nn.GELU())
 
@@ -377,14 +424,35 @@ class ConvUnit3D(nn.Sequential):
 
     @staticmethod
     def get_num_groups(num_channels, max_groups=8):
+        """Find the largest allowed group count dividing the channels."""
         for g in reversed(range(1, max_groups + 1)):
             if num_channels % g == 0:
                 return g
         return 1
 
 
+def _conv_units(
+    in_channels, out_channels, kernel_size, use_double, *, residual
+):
+    """Build the main CNN path, delaying the last GELU for a residual add."""
+    layers = [ConvUnit3D(in_channels, out_channels, kernel_size)]
+    if use_double:
+        layers.append(
+            ConvUnit3D(
+                out_channels,
+                out_channels,
+                kernel_size,
+                activation=not residual,
+            )
+        )
+    return nn.Sequential(*layers)
+
+
 def register_block(name):
+    """Register a CNN block under the name used in checkpoints."""
+
     def wrap(cls):
+        """Record the constructor without wrapping the class."""
         BLOCK_REGISTRY[name] = cls
         return cls
 
@@ -393,116 +461,44 @@ def register_block(name):
 
 @register_block("conv")
 class ConvBlock3D(nn.Module):
+    """Plain CNN block with 2x downsampling."""
 
     def __init__(
-        self,
-        in_channels,
-        out_channels,
-        kernel_size=3,
-        use_double=True,
+        self, in_channels, out_channels, kernel_size=3, use_double=True
     ):
+        """Build one or two convolution units followed by max pooling."""
         super().__init__()
-
         self.out_channels = out_channels
-
-        layers = [
-            ConvUnit3D(
-                in_channels,
-                out_channels,
-                kernel_size,
-            )
-        ]
-
-        if use_double:
-            layers.append(
-                ConvUnit3D(
-                    out_channels,
-                    out_channels,
-                    kernel_size,
-                )
-            )
-
-        self.conv = nn.Sequential(*layers)
+        self.conv = _conv_units(
+            in_channels, out_channels, kernel_size, use_double, residual=False
+        )
         self.pool = nn.MaxPool3d(2)
 
     def forward(self, x):
-        x = self.conv(x)
-        return self.pool(x)
+        """Pool the convolutional response."""
+        return self.pool(self.conv(x))
 
 
 @register_block("res")
 class ResConvBlock3D(nn.Module):
-    """
-    3D convolutional block with a residual connection around the conv unit(s),
-    followed by downsampling. The skip path projects channels via a 1x1 conv
-    when in_channels != out_channels (or is an identity otherwise), so the
-    residual add is always shape-compatible.
-    """
+    """Group-normalized CNN block with a residual before max pooling."""
 
     def __init__(
-        self,
-        in_channels,
-        out_channels,
-        kernel_size=3,
-        use_double=True,
+        self, in_channels, out_channels, kernel_size=3, use_double=True
     ):
-        """
-        Instantiates a ResConvBlock3D object.
-
-        Parameters
-        ----------
-        in_channels : int
-            Number of input channels to this block.
-        out_channels : int
-            Number of output channels from this block.
-        kernel_size : int, optional
-            Size of kernel used on convolutional layers. Default is 3.
-        use_double : bool, optional
-            Indication of whether to apply a second conv+norm before the
-            residual add. Default is True.
-        """
-        # Call parent class
+        """Match shortcut channels to the main CNN path."""
         super().__init__()
-
         self.out_channels = out_channels
-
-        layers = [
-            ConvUnit3D(
-                in_channels,
-                out_channels,
-                kernel_size,
-            )
-        ]
-
-        if use_double:
-            layers.append(
-                ConvUnit3D(
-                    out_channels,
-                    out_channels,
-                    kernel_size,
-                    activation=False,
-                )
-            )
-
-        self.main = nn.Sequential(*layers)
-        self.skip = (
-            nn.Identity()
-            if in_channels == out_channels
-            else nn.Conv3d(
-                in_channels,
-                out_channels,
-                kernel_size=1,
-                bias=False,
-            )
+        self.main = _conv_units(
+            in_channels, out_channels, kernel_size, use_double, residual=True
         )
-
+        self.skip = _shortcut(in_channels, out_channels)
         self.act = nn.GELU()
         self.pool = nn.MaxPool3d(2)
 
     def forward(self, x):
-        x = self.main(x) + self.skip(x)
-        x = self.act(x)
-        return self.pool(x)
+        """Add the skip connection before activation and downsampling."""
+        return self.pool(self.act(self.main(x) + self.skip(x)))
 
 
 class CenterWeightedPool3D(nn.Module):
@@ -555,191 +551,8 @@ class CenterWeightedPool3D(nn.Module):
         weights = (weights / weights.sum()).view(1, 1, d, h, w)
         return (x.float() * weights).sum(dim=(2, 3, 4)).to(x.dtype)
 
-
-# --- Vision Transformers ---
-class ViT3D(nn.Module):
-
-    def __init__(
-        self,
-        input_shape,
-        patch_size=16,
-        embed_dim=256,
-        depth=6,
-        num_heads=4,
-        mlp_ratio=4.0,
-        dropout=0.1,
-        output_dim=1,
-        stem_channels=64,
-        stem_depth=4,
-    ):
-        super().__init__()
-        in_channels, d, h, w = input_shape
-        assert (
-            d % patch_size == 0 and h % patch_size == 0 and w % patch_size == 0
-        ), f"input_shape dims must be divisible by patch_size={patch_size}"
-
-        # Save model config
-        self.config = {
-            "input_shape": tuple(input_shape),
-            "patch_size": patch_size,
-            "embed_dim": embed_dim,
-            "depth": depth,
-            "num_heads": num_heads,
-            "mlp_ratio": mlp_ratio,
-            "dropout": dropout,
-            "output_dim": output_dim,
-            "stem_channels": stem_channels,
-            "stem_depth": stem_depth,
-        }
-
-        self.embed_dim = embed_dim
-        self.num_d = d // patch_size
-        self.num_h = h // patch_size
-        self.num_w = w // patch_size
-
-        # Patch embedding with conv stem
-        self.patch_embed = PatchEmbed3D(
-            in_channels,
-            embed_dim,
-            patch_size,
-            stem_channels=stem_channels,
-            stem_depth=stem_depth,
-        )
-
-        # CLS token with its own learned positional embedding
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
-        self.cls_pos = nn.Parameter(torch.zeros(1, 1, embed_dim))
-
-        # Fixed sinusoidal positional embeddings in spherical coordinates
-        patch_pe = self._build_spherical_pe(
-            self.num_d, self.num_h, self.num_w, embed_dim
-        )
-        self.register_buffer("patch_pos_embed", patch_pe, persistent=False)
-        self.pos_drop = nn.Dropout(dropout)
-
-        # Transformer
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=embed_dim,
-            nhead=num_heads,
-            dim_feedforward=int(embed_dim * mlp_ratio),
-            dropout=dropout,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=depth)
-        self.norm = nn.LayerNorm(embed_dim)
-
-        # Center-weighted pooling over spatial patch tokens
-        self.center_pool = CenterWeightedPool3D()
-
-        # Head receives CLS token, center-pooled patch tokens, and max-pooled patch tokens
-        self.head = FeedForwardNet(3 * embed_dim, output_dim, 3)
-
-        self.apply(self.init_weights)
-        nn.init.trunc_normal_(self.cls_token, std=0.02)
-        nn.init.trunc_normal_(self.cls_pos, std=0.02)
-
-    def save(self, path):
-        torch.save(
-            {"config": self.config, "state_dict": self.state_dict()}, path
-        )
-
-    @classmethod
-    def load(cls, path, map_location=None):
-        ckpt = torch.load(path, map_location=map_location)
-        model = cls(**ckpt["config"])
-        model.load_state_dict(ckpt["state_dict"])
-        return model
-
-    @staticmethod
-    def init_weights(m):
-        if isinstance(m, nn.Linear):
-            nn.init.trunc_normal_(m.weight, std=0.02)
-            if m.bias is not None:
-                nn.init.constant_(m.bias, 0)
-        elif isinstance(m, nn.LayerNorm):
-            nn.init.constant_(m.weight, 1)
-            nn.init.constant_(m.bias, 0)
-        elif isinstance(m, nn.Conv3d):
-            nn.init.trunc_normal_(m.weight, std=0.02)
-            if m.bias is not None:
-                nn.init.constant_(m.bias, 0)
-
-    @staticmethod
-    def _build_spherical_pe(num_d, num_h, num_w, embed_dim):
-        """
-        Fixed sinusoidal positional encoding in spherical coordinates centered
-        on the patch grid. Each of r, theta, phi is independently encoded with
-        the same frequency bank and the results are summed.
-        Returns (1, num_d * num_h * num_w, embed_dim).
-        """
-        d_c = torch.arange(num_d, dtype=torch.float32) - (num_d - 1) / 2
-        h_c = torch.arange(num_h, dtype=torch.float32) - (num_h - 1) / 2
-        w_c = torch.arange(num_w, dtype=torch.float32) - (num_w - 1) / 2
-        dg, hg, wg = torch.meshgrid(d_c, h_c, w_c, indexing="ij")
-
-        r = (dg**2 + hg**2 + wg**2).sqrt().clamp(min=1e-6)
-        theta = (dg / r).clamp(-1 + 1e-6, 1 - 1e-6).acos()  # [0, pi]
-        phi = wg.atan2(hg) + torch.pi  # [0, 2*pi]
-
-        # Scale r to [0, 2*pi] so coordinates share the same frequency base
-        r_scaled = r / r.amax() * (2 * torch.pi)
-
-        half = embed_dim // 2
-        denom = 10000.0 ** (
-            2 * torch.arange(half, dtype=torch.float32) / embed_dim
-        )
-
-        def encode(v):
-            args = v.reshape(-1, 1) / denom
-            return torch.cat([args.sin(), args.cos()], dim=1)  # (N, embed_dim)
-
-        pe = encode(r_scaled) + encode(theta) + encode(phi)
-        return pe.unsqueeze(0)  # (1, num_patches, embed_dim)
-
-    def forward(self, x):
-        b = x.shape[0]
-        x = self.patch_embed(x)
-        cls = self.cls_token.expand(b, -1, -1)
-        x = torch.cat([cls, x], dim=1)
-        x = self.pos_drop(
-            x + torch.cat([self.cls_pos, self.patch_pos_embed], dim=1)
-        )
-        x = self.norm(self.encoder(x))
-        patches = (
-            x[:, 1:]
-            .transpose(1, 2)
-            .view(b, self.embed_dim, self.num_d, self.num_h, self.num_w)
-        )
-        max_pool = patches.amax(dim=(2, 3, 4))
-        feat = torch.cat([x[:, 0], self.center_pool(patches), max_pool], dim=1)
-        return self.head(feat)
-
-
-class PatchEmbed3D(nn.Module):
-    """
-    Optional conv stem for local feature extraction followed by a strided
-    conv that maps spatial patches to token embeddings.
-    """
-
-    def __init__(
-        self,
-        in_channels,
-        embed_dim,
-        patch_size=4,
-        stem_channels=32,
-        stem_depth=2,
-    ):
-        super().__init__()
-        layers, c = [], in_channels
-        for _ in range(stem_depth):
-            layers.append(ConvUnit3D(c, stem_channels, kernel_size=3))
-            c = stem_channels
-        self.stem = nn.Sequential(*layers) if layers else nn.Identity()
-        self.proj = nn.Conv3d(
-            c, embed_dim, kernel_size=patch_size, stride=patch_size
-        )
-
-    def forward(self, x):
-        return self.proj(self.stem(x)).flatten(2).transpose(1, 2)
+    def with_max(self, x):
+        """Concatenate center-weighted and global max features per channel."""
+        center = self(x)
+        maximum = F.adaptive_max_pool3d(x, 1).flatten(1)
+        return torch.cat([center, maximum], dim=1)

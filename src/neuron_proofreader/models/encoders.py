@@ -13,11 +13,13 @@ its constructor arguments so a checkpoint can rebuild it.
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from arborist.models.arborist import ArboristEncoder
-from neuron_proofreader.models.resnet3d import ResNet3D18
-from neuron_proofreader.models.vision_models import CNN3D, CenterWeightedPool3D
+from neuron_proofreader.models.vision_models import (
+    CNN3D,
+    CenterWeightedPool3D,
+    ResNet3D18,
+)
 
 
 class VisionEncoder(nn.Module):
@@ -113,20 +115,9 @@ class VisionEncoder(nn.Module):
         """Pool shared and task-specific features from one CNN pass."""
         stages = self.backbone.encode(img)
 
-        # Multi-scale pooling of the backbone stages (center-weighted + max)
-        shared = []
-        stage_pools = zip(
-            self.backbone.pool_stage_idxs, self.backbone.center_pools
-        )
-        for idx, pool in stage_pools:
-            shared.append(_center_and_max(stages[idx], pool))
-        shared = self.backbone.drop(torch.cat(shared, dim=1))
-
-        # Task-specific conv and pooling on the final stage
+        shared = self.backbone.pool_features(stages)
         task = self.task_conv(stages[self.backbone.pool_stage_idxs[-1]])
-        task = _center_and_max(task, self.task_pool)
-
-        return torch.cat([shared, task], dim=1)
+        return torch.cat([shared, self.task_pool.with_max(task)], dim=1)
 
 
 class MultimodalEncoder(nn.Module):
@@ -193,10 +184,3 @@ class MultimodalEncoder(nn.Module):
         z_img = self.vision(img)
         z_tree = self.arborist(tree_samples).to(z_img.device)
         return torch.cat([z_img, z_tree], dim=1)
-
-
-def _center_and_max(x, center_pool):
-    """Concatenates center-weighted and max pooling of a 3D feature map."""
-    return torch.cat(
-        [center_pool(x), F.adaptive_max_pool3d(x, 1).flatten(1)], dim=1
-    )
