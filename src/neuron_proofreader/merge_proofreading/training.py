@@ -21,6 +21,8 @@ from neuron_proofreader.models.proofreading_models import MergeHead, MergeModel
 from neuron_proofreader.models.vision_models import ResNet3D18
 from neuron_proofreader.utils.ml_util import inference_autocast
 
+DEFAULT_RECALL = 0.95
+
 
 def warm_start(vision: dict, morphology: dict) -> MergeModel:
     """Initialize a detector at the mean of two pretrained logits."""
@@ -58,7 +60,16 @@ def load_detector(path: Path, device="cpu", *, vision_factory=None):
 class MergeTrainer(Trainer):
     """Use the shared epoch loops with staged unfreezing and auxiliary BCE."""
 
-    def __init__(self, model, directory, epochs, device, freeze_epochs):
+    def __init__(
+        self,
+        model,
+        directory,
+        epochs,
+        device,
+        freeze_epochs,
+        *,
+        enforced_recall=DEFAULT_RECALL,
+    ):
         """Configure one pretraining or fine-tuning stage."""
         self.freeze_epochs = freeze_epochs
         self.has_aux_heads = isinstance(model, MergeModel) and isinstance(
@@ -79,6 +90,7 @@ class MergeTrainer(Trainer):
             exp_name=directory.name,
             device=device,
             max_epochs=epochs,
+            enforced_recall=enforced_recall,
             use_amp=scale,
         )
 
@@ -110,9 +122,9 @@ class MergeTrainer(Trainer):
         return labels, logits, loss
 
     def _validation_metrics(self, loader):
-        """Select at 95% recall and calibrate both thresholds in one pass."""
+        """Calibrate the cutoff at the same recall floor used for selection."""
         metrics = self.validate_epoch(loader)
-        stats = metrics.compute(min_recall=0.95)
+        stats = metrics.compute(min_recall=self.enforced_recall)
         if "f1_at_recall" not in stats:
             raise ValueError(
                 "Validation requires both merge and non-merge labels"
@@ -120,8 +132,8 @@ class MergeTrainer(Trainer):
         return {
             "val_loss": stats["loss"],
             "f1_at_recall": stats["f1_at_recall"],
-            "val_threshold_95": metrics.threshold_at_recall(0.95),
-            "val_threshold_96": metrics.threshold_at_recall(0.96),
+            "enforced_recall": self.enforced_recall,
+            "val_threshold": stats["threshold"],
         }
 
     def epochs(self, train_loader, val_loader):
@@ -166,18 +178,26 @@ def fit(
     device="cuda",
     run: dict | None = None,
     freeze_epochs: int = 0,
+    enforced_recall: float = DEFAULT_RECALL,
 ) -> dict:
     """Fit one stage. Use freeze_epochs for pretrained multimodal runs.
 
-    The two loaders must be re-iterable. The optional run metadata is stored
-    in the checkpoint without requiring experiment-specific classes.
+    The loaders must be re-iterable. At each epoch, maximize precision at
+    validation recall >= enforced_recall. Keep the best F1 at that cutoff.
     """
     if epochs < 1 or patience < 1 or freeze_epochs < 0:
         raise ValueError("Invalid epoch count, patience or freeze duration")
     directory = Path(directory)
-    trainer = MergeTrainer(model, directory, epochs, device, freeze_epochs)
+    trainer = MergeTrainer(
+        model,
+        directory,
+        epochs,
+        device,
+        freeze_epochs,
+        enforced_recall=enforced_recall,
+    )
 
-    # Select only on validation, keeping both thresholds from one epoch.
+    # Keep the weights and cutoff from the same validation epoch.
     best, best_epoch = -1.0, -1
     with (directory / "metrics.jsonl").open("w") as log:
         for row in trainer.epochs(train_loader, val_loader):
@@ -185,7 +205,8 @@ def fit(
             print(json.dumps(row), file=log, flush=True)
             score = row["f1_at_recall"]
             print(
-                f"{directory.name} epoch {epoch}: val F1@95={score:.4f}",
+                f"{directory.name} epoch {epoch}: "
+                f"val F1@{100 * enforced_recall:g}={score:.4f}",
                 flush=True,
             )
             if score > best:
