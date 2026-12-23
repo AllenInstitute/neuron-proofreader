@@ -4,11 +4,8 @@ Created on Tue Nov 24 2026
 @author: Anna Grim
 @email: anna.grim@alleninstitute.org
 
-Encoders shared by the proofreading models: the image patch encoder and
-its multimodal combination with arborist's ArboristEncoder. The merge and
-split models differ only in the classification head on top of
-MultimodalEncoder. Each encoder exposes ``embed_dim`` and a ``config`` of
-its constructor arguments so a checkpoint can rebuild it.
+Projected image features and the concatenation encoder used by earlier
+proofreading checkpoints. New task heads use MultimodalArborist.
 """
 
 import torch
@@ -59,6 +56,7 @@ class VisionEncoder(nn.Module):
             **backbone_kwargs,
         }
         self.embed_dim = embed_dim
+        self.feature_dim = embed_dim
 
         # Preserve the original CNN configuration and parameter names.
         if vision_backbone == "cnn3d":
@@ -153,8 +151,17 @@ class MultimodalEncoder(nn.Module):
         vision_backbone="cnn3d",
         **vision_backbone_kwargs,
     ):
-        """Instantiates a MultimodalEncoder object."""
+        """Rebuild the concatenation encoder for older checkpoints."""
         super().__init__()
+        self.config = {
+            "patch_shape": tuple(patch_shape),
+            "img_embed_dim": img_embed_dim,
+            "arborist_latent_dim": arborist_latent_dim,
+            "arborist_kwargs": arborist_kwargs,
+            "dropout": dropout,
+            "vision_backbone": vision_backbone,
+            **vision_backbone_kwargs,
+        }
         self.vision = VisionEncoder(
             patch_shape,
             img_embed_dim,
