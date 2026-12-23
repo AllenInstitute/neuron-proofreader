@@ -4,16 +4,18 @@ Created on Fri Aug 15 12:00:00 2026
 @author: Anna Grim
 @email: anna.grim@alleninstitute.org
 
-Single-task proofreading models: a shared MultimodalEncoder with a merge
-or split head.
+Split correction with MultimodalArborist and the proposal graph head.
+MergeModel is retained for earlier concatenation-based merge checkpoints.
 """
 
+from arborist.models.transformer import BaseModel
 from torch_geometric import nn as nn_geometric
 
 import torch
 import torch.nn as nn
 
-from neuron_proofreader.models.encoders import MultimodalEncoder
+from neuron_proofreader.models.encoders import MultimodalEncoder, VisionEncoder
+from neuron_proofreader.models.multimodal_arborist import MultimodalArborist
 from neuron_proofreader.utils.ml_util import FeedForwardNet
 
 # GATv2Conv layers are lazy, so checkpoints may hold uninitialized parameters
@@ -22,148 +24,167 @@ torch.serialization.add_safe_globals(
 )
 
 
-class ProofreadingModel(nn.Module):
-    """
-    Base class for the single-task proofreading models: a MultimodalEncoder
-    plus the config and checkpoint handling they share. Subclasses add
-    a head and ``forward``.
-
-    Parameters
-    ----------
-    patch_shape : Tuple[int]
-        Image patch shape (C, D, H, W).
-    **encoder_kwargs
-        Forwarded to MultimodalEncoder.
-    """
-
-    def __init__(self, patch_shape, **encoder_kwargs):
-        """Instantiates a ProofreadingModel object."""
-        super().__init__()
-        self.config = {"patch_shape": tuple(patch_shape), **encoder_kwargs}
-        self.encoder = MultimodalEncoder(patch_shape, **encoder_kwargs)
-
-    def save(self, path):
-        """Saves the config and weights to a checkpoint."""
-        state = {"config": self.config, "state_dict": self.state_dict()}
-        torch.save(state, path)
-
-    @classmethod
-    def load(cls, path, map_location=None):
-        """
-        Reconstructs a model from a checkpoint written by ``save``.
-
-        Parameters
-        ----------
-        path : str
-            Path to the checkpoint.
-        map_location : str or torch.device, optional
-            Passed through to torch.load. Default is None.
-
-        Returns
-        -------
-        ProofreadingModel
-        """
-        ckpt = torch.load(path, map_location=map_location, weights_only=True)
-        model = cls(**ckpt["config"])
-        model.load_state_dict(ckpt["state_dict"])
-        return model
-
-
-class MergeModel(ProofreadingModel):
-    """
-    Merge detector: a MultimodalEncoder embedding of the candidate site
-    classified by a FeedForwardNet.
-
-    Parameters
-    ----------
-    patch_shape : Tuple[int]
-        Image patch shape (C, D, H, W).
-    dropout : float, optional
-        Dropout in the vision projection and before the head. Default is
-        0.1.
-    """
+class MergeModel(BaseModel):
+    """Concatenation-based merge classifier for legacy runs and builders."""
 
     def __init__(self, patch_shape, dropout=0.1, **encoder_kwargs):
-        """Instantiates a MergeModel object."""
-        super().__init__(patch_shape, dropout=dropout, **encoder_kwargs)
+        """Reconstruct the original image/graph encoder and MLP readout."""
+        super().__init__()
+        self.config = {
+            "patch_shape": tuple(patch_shape),
+            "dropout": dropout,
+            **encoder_kwargs,
+        }
+        self.encoder = MultimodalEncoder(**self.config)
         self.drop = nn.Dropout(dropout)
         self.head = FeedForwardNet(self.encoder.embed_dim, 1, 3)
 
     def forward(self, x):
-        """
-        Parameters
-        ----------
-        x : dict
-            Batch with "img" (B, C, D, H, W) and "tree_sample"
-            (List[TreeSample]).
-
-        Returns
-        -------
-        torch.Tensor
-            Logits of shape (B, 1).
-        """
-        return self.head(self.drop(self.encoder(x["img"], x["tree_sample"])))
+        """Score a batch of merge sites."""
+        features = self.encoder(x["img"], x["tree_sample"])
+        return self.head(self.drop(features))
 
 
-class SplitModel(ProofreadingModel):
-    """
-    Split corrector: MultimodalEncoder embeddings of each proposal, plus the
-    proposal length, classified by a SplitHead. Keyword arguments other than
-    ``gnn_hidden_dim``, ``gnn_n_layers`` and ``split_heads`` are those of
-    MultimodalEncoder.
+class SplitModel(BaseModel):
+    """Apply a proposal graph head to MultimodalArborist features.
 
-    Parameters
-    ----------
-    patch_shape : Tuple[int]
-        Image patch shape (C, D, H, W).
-    gnn_hidden_dim : int, optional
-        Node embedding dimension entering the GAT. Default is 96.
-    gnn_n_layers : int, optional
-        Message passing layers. Default is 3.
-    split_heads : int, optional
-        GAT attention heads. Default is 4.
+    Supply a headless encoder directly, use from_merge to initialize from a
+    trained detector, or pass patch_shape and the usual encoder settings to
+    train from scratch. The split-specific inputs stay out of the backbone.
     """
 
     def __init__(
         self,
-        patch_shape,
+        patch_shape=None,
         gnn_hidden_dim=96,
         gnn_n_layers=3,
         split_heads=4,
+        *,
+        encoder=None,
         **encoder_kwargs,
     ):
-        """Instantiates a SplitModel object."""
-        super().__init__(patch_shape, **encoder_kwargs)
+        """Build the encoder once and attach only the split readout."""
+        super().__init__()
+        if encoder is None:
+            if patch_shape is None:
+                raise ValueError("Provide patch_shape or a headless encoder")
+            encoder = self._build_encoder(patch_shape, **encoder_kwargs)
+        elif patch_shape is not None or encoder_kwargs:
+            raise ValueError("An encoder already defines its input settings")
+
+        # Older checkpoints use concatenated embeddings, not interactions.
+        self.encoder = encoder
+        if isinstance(encoder, MultimodalEncoder):
+            self.config = dict(encoder.config)
+            feature_dim = encoder.embed_dim
+        else:
+            if encoder.include_head:
+                raise ValueError(
+                    "Use include_head=False or SplitModel.from_merge"
+                )
+            self.config = {
+                "model_type": "multimodal_arborist_split",
+                "encoder": encoder.config,
+            }
+            feature_dim = encoder.feature_dim
+
+        # One extra scalar encodes the proposed gap length.
         self.config.update(
             gnn_hidden_dim=gnn_hidden_dim,
             gnn_n_layers=gnn_n_layers,
             split_heads=split_heads,
         )
         self.head = SplitHead(
-            self.encoder.embed_dim + 1,
+            feature_dim + 1,
             hidden_dim=gnn_hidden_dim,
             heads=split_heads,
             n_layers=gnn_n_layers,
         )
 
-    def forward(self, x):
-        """
-        Parameters
-        ----------
-        x : dict
-            Batch with "img" (N, C, D, H, W), "tree_samples"
-            (List[TreeSample], one per proposal), "edge_index_dict" and
-            "n_branches".
+    @staticmethod
+    def _build_encoder(
+        patch_shape,
+        img_embed_dim=96,
+        arborist_latent_dim=64,
+        arborist_kwargs=None,
+        dropout=0.1,
+        modality_dropout=0.2,
+        **vision_kwargs,
+    ):
+        """Build the shared encoder from a training script's settings."""
+        vision = VisionEncoder(
+            patch_shape, img_embed_dim, dropout, **vision_kwargs
+        )
+        tree = {
+            **MultimodalArborist.DEFAULT_ARBORIST_KWARGS,
+            "curve_latent_dim": arborist_latent_dim,
+            **(arborist_kwargs or {}),
+        }
+        return MultimodalArborist(
+            vision,
+            arborist_kwargs=tree,
+            dropout=dropout,
+            modality_dropout=modality_dropout,
+            include_head=False,
+        )
 
-        Returns
-        -------
-        torch.Tensor
-            Logits of shape (N, 1), one per proposal.
-        """
-        z = self.encoder(x["img"], x["tree_samples"])
-        length = proposal_length_feature(x["tree_samples"], z.device, z.dtype)
-        z = torch.cat([z, length], dim=1)
-        return self.head(z, x["edge_index_dict"], x["n_branches"])
+    @classmethod
+    def from_merge(
+        cls,
+        merge,
+        gnn_hidden_dim=96,
+        gnn_n_layers=3,
+        split_heads=4,
+        *,
+        vision_factory=None,
+    ):
+        """Copy trained features without modifying the merge detector."""
+        config = {**merge.config, "include_head": False}
+        encoder = MultimodalArborist.from_config(
+            config, vision_factory=vision_factory
+        )
+        state = merge.state_dict()
+        encoder.load_state_dict({k: state[k] for k in encoder.state_dict()})
+        return cls(
+            encoder=encoder,
+            gnn_hidden_dim=gnn_hidden_dim,
+            gnn_n_layers=gnn_n_layers,
+            split_heads=split_heads,
+        )
+
+    @classmethod
+    def load(cls, path, map_location="cpu", *, vision_factory=None):
+        """Load a split checkpoint without requiring the original merge run."""
+        state = torch.load(path, map_location=map_location, weights_only=True)
+        cfg = dict(state["config"])
+        kind = cfg.pop("model_type", None)
+        if kind == "multimodal_arborist_split":
+            encoder = MultimodalArborist.from_config(
+                cfg.pop("encoder"), vision_factory=vision_factory
+            )
+        elif kind is None and "patch_shape" in cfg:
+            # Legacy split checkpoints stored the encoder settings inline.
+            head = {
+                k: cfg.pop(k)
+                for k in ("gnn_hidden_dim", "gnn_n_layers", "split_heads")
+            }
+            encoder = MultimodalEncoder(**cfg)
+            cfg = head
+        else:
+            raise ValueError("Expected a split model checkpoint")
+        model = cls(encoder=encoder, **cfg)
+        model.load_state_dict(state["state_dict"])
+        return model
+
+    def forward(self, x):
+        """Return one connection logit per proposal in the graph batch."""
+        trees = x["tree_samples"]
+        features = self.encoder(x["img"], trees)
+        length = proposal_length_feature(
+            trees, features.device, features.dtype
+        )
+        proposals = torch.cat([features, length], dim=1)
+        return self.head(proposals, x["edge_index_dict"], x["n_branches"])
 
 
 # --- Split head
@@ -243,11 +264,13 @@ class SplitHead(nn.Module):
         self.fusion = FeedForwardNet(in_dim, hidden_dim, 2)
         self.branch_relay = nn.Parameter(torch.zeros(hidden_dim))
         nn.init.normal_(self.branch_relay, std=0.02)
-        self.gats = nn.ModuleList([
-            _build_hetero_gat(hidden_dim * heads ** i, heads)
-            for i in range(n_layers)
-        ])
-        self.output = nn.Linear(hidden_dim * heads ** n_layers, 1)
+        self.gats = nn.ModuleList(
+            [
+                _build_hetero_gat(hidden_dim * heads**i, heads)
+                for i in range(n_layers)
+            ]
+        )
+        self.output = nn.Linear(hidden_dim * heads**n_layers, 1)
 
     def forward(self, z, edge_index_dict, n_branches):
         """
