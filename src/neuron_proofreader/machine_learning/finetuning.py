@@ -75,26 +75,13 @@ def load_detector(path: Path, device="cpu", *, vision_factory=None):
     return model.to(device).eval(), state
 
 
-def _batches(loader, model):
-    """Accept native proposal graphs or already collated (inputs, labels)."""
+def _batches(loader):
+    """Normalize proposal graphs and collated batches to (inputs, labels)."""
     for batch in loader:
         if isinstance(batch, (tuple, list)):
-            inputs, labels = batch
+            yield batch
         else:
-            inputs, labels = batch.get_inputs(), batch.get_targets()
-
-        # Select only the required modality before moving data to the GPU.
-        if isinstance(inputs, Mapping):
-            if isinstance(model, VisionModel):
-                inputs = inputs["img"]
-            elif isinstance(model, ArboristClassifier):
-                key = (
-                    "tree_samples"
-                    if "tree_samples" in inputs
-                    else "tree_sample"
-                )
-                inputs = inputs[key]
-        yield inputs, labels
+            yield batch.get_inputs(), batch.get_targets()
 
 
 class StagedTrainer(Trainer):
@@ -127,9 +114,12 @@ class StagedTrainer(Trainer):
             raise ValueError(
                 "Freezing requires a multimodal proofreading model"
             )
+
+        # Use the same operating point for calibration and model selection.
         self.constraint = (
             "recall" if enforced_recall is not None else "precision"
         )
+        self.metric = f"f1_at_{self.constraint}"
         self.freeze_epochs = freeze_epochs
         self.patience = patience
         self.directory = Path(directory)
@@ -164,18 +154,86 @@ class StagedTrainer(Trainer):
             fine_tune=self.freeze_epochs > 0,
         )
 
+    # --- Training schedule ---
+    def run(self, train_loader, val_loader, *, run_metadata=None) -> dict:
+        """Keep the best feasible checkpoint and stop after stale epochs."""
+        # Only the pretrained merge readouts form a usable initial detector.
+        first_epoch = -1 if self.freeze_epochs and self.has_aux_heads else 0
+        self.best_epoch = None
+        with (self.directory / "metrics.jsonl").open("w") as log:
+            for epoch in range(first_epoch, self.max_epochs):
+                row = {"epoch": epoch}
+                if epoch >= 0:
+                    row["train_loss"] = self._train_stage_epoch(
+                        train_loader, epoch
+                    )
+                row.update(self._validation_metrics(val_loader, epoch))
+                self._log_epoch(log, row)
+
+                # Patience starts only after the first feasible checkpoint.
+                self._save_if_improved(row, run_metadata)
+                if self.best_epoch is None:
+                    continue
+                if epoch - self.best_epoch >= self.patience:
+                    break
+
+        if self.best_epoch is None:
+            raise RuntimeError("No validation cutoff met the requested floor")
+        return {"epoch": self.best_epoch, self.metric: self.best_f1}
+
+    def _train_stage_epoch(self, loader, epoch: int) -> float:
+        """Apply the freeze schedule and return the mean training loss."""
+        if self.freeze_epochs:
+            self.model.set_backbones_frozen(epoch < self.freeze_epochs)
+        metrics = self.train_epoch(_batches(loader), collect_scores=False)
+        if not metrics.n:
+            raise ValueError("Training loader yielded no examples")
+        self.scheduler.step()
+        return metrics.loss / metrics.n
+
+    def _validation_metrics(self, loader, epoch: int) -> dict:
+        """Calibrate a cutoff and score it using validation data alone."""
+        metrics = self.validate_epoch(_batches(loader))
+        stats = metrics.compute(
+            min_recall=self.enforced_recall,
+            min_precision=self.enforced_precision,
+        )
+        if self.metric not in stats:
+            raise ValueError(
+                "Validation requires both positive and negative labels"
+            )
+
+        # Infeasible floors have no threshold and cannot win.
+        score = self._checkpoint_f1(stats, epoch)
+        row = {"val_loss": stats["loss"], self.metric: score}
+        if self.enforced_recall is not None:
+            row["enforced_recall"] = self.enforced_recall
+        else:
+            row["enforced_precision"] = self.enforced_precision
+        if score is not None:
+            row["val_threshold"] = stats["threshold"]
+        return row
+
+    # --- Model inputs and losses ---
+    def _model_inputs(self, inputs):
+        """Select the needed modality before moving a batch to the GPU."""
+        if not isinstance(inputs, Mapping):
+            return inputs
+        if isinstance(self.model, VisionModel):
+            return inputs["img"]
+        if isinstance(self.model, ArboristClassifier):
+            if "tree_samples" in inputs:
+                return inputs["tree_samples"]
+            return inputs["tree_sample"]
+        return inputs
+
     def forward_pass(self, inputs, labels):
-        """Use auxiliary BCE only when the two merge readouts are training."""
-        inputs = self.to_device(inputs)
+        """Compute BCE, adding auxiliary losses only for trainable readouts."""
+        inputs = self.to_device(self._model_inputs(inputs))
         labels = labels.to(self.device)
         with inference_autocast(self.device):
             if self.has_aux_heads and self.model.head.img_head.training:
-                logits, img, tree = self.model.forward_with_aux(
-                    inputs["img"], inputs["tree_sample"]
-                )
-                loss = self.criterion(logits, labels) + 0.5 * (
-                    self.criterion(img, labels) + self.criterion(tree, labels)
-                )
+                logits, loss = self._merge_loss_with_aux(inputs, labels)
             else:
                 # Split patches are stored in half precision, even on CPU.
                 if torch.is_tensor(inputs) and not torch.is_autocast_enabled():
@@ -184,77 +242,44 @@ class StagedTrainer(Trainer):
                 loss = self.criterion(logits, labels)
         return labels, logits, loss
 
-    def _epoch(self, epoch, train_loader, val_loader):
-        """Train once, then calibrate one cutoff using validation only."""
-        row = {"epoch": epoch}
-        if epoch >= 0:
-            if self.freeze_epochs:
-                self.model.set_backbones_frozen(epoch < self.freeze_epochs)
-            metrics = self.train_epoch(
-                _batches(train_loader, self.model), collect_scores=False
-            )
-            if not metrics.n:
-                raise ValueError("Training loader yielded no examples")
-            self.scheduler.step()
-            row["train_loss"] = metrics.loss / metrics.n
-
-        # Infeasible precision targets have no cutoff and cannot win.
-        metrics = self.validate_epoch(_batches(val_loader, self.model))
-        stats = metrics.compute(
-            min_recall=self.enforced_recall,
-            min_precision=self.enforced_precision,
+    def _merge_loss_with_aux(self, inputs, labels):
+        """Give each unimodal classifier half the weight of the fused one."""
+        logits, img_logits, tree_logits = self.model.forward_with_aux(
+            inputs["img"], inputs["tree_sample"]
         )
-        metric = f"f1_at_{self.constraint}"
-        if metric not in stats:
-            raise ValueError(
-                "Validation requires both positive and negative labels"
-            )
-        row["val_loss"] = stats["loss"]
-        row[metric] = self._checkpoint_f1(stats, epoch)
-        row[f"enforced_{self.constraint}"] = (
-            self.enforced_recall or self.enforced_precision
-        )
-        if row[metric] is not None:
-            row["val_threshold"] = stats["threshold"]
-        return row
+        img_loss = self.criterion(img_logits, labels)
+        tree_loss = self.criterion(tree_logits, labels)
+        loss = self.criterion(logits, labels) + 0.5 * (img_loss + tree_loss)
+        return logits, loss
 
-    def _save_best(self, row, run):
-        """Replace the previous checkpoint only after a successful write."""
+    # --- Reporting and checkpoints ---
+    def _log_epoch(self, log, row):
+        """Write the full metrics row and print the selection score."""
+        print(json.dumps(row), file=log, flush=True)
+        print(
+            f"{self.model_name} epoch {row['epoch']}: "
+            f"val {self.metric}={row[self.metric]}",
+            flush=True,
+        )
+
+    def _save_if_improved(self, row, run_metadata):
+        """Save the first feasible epoch and any strict F1 improvements."""
+        score = row[self.metric]
+        if score is None:
+            return
+        if self.best_epoch is not None and score <= self.best_f1:
+            return
+
+        # Keep the previous checkpoint until the write succeeds.
         state = dict(
             row, config=self.model.config, state_dict=self.model.state_dict()
         )
-        if run is not None:
-            state["run"] = run
+        if run_metadata is not None:
+            state["run"] = run_metadata
         tmp = self.directory / "best.tmp"
         torch.save(state, tmp)
         tmp.replace(self.directory / "best.pth")
 
-    def run(self, train_loader, val_loader, *, run_metadata=None) -> dict:
-        """Keep the best feasible F1 and its threshold from the same epoch."""
-        # Only the pretrained merge readouts form a usable initial detector.
-        first = -1 if self.freeze_epochs and self.has_aux_heads else 0
-        metric = f"f1_at_{self.constraint}"
-        best = None
-        with (self.directory / "metrics.jsonl").open("w") as log:
-            for epoch in range(first, self.max_epochs):
-                row = self._epoch(epoch, train_loader, val_loader)
-                score = row[metric]
-                print(json.dumps(row), file=log, flush=True)
-                print(
-                    f"{self.model_name} epoch {epoch}: val {metric}={score}",
-                    flush=True,
-                )
-
-                # Wait for the first feasible epoch before counting patience.
-                if score is not None and (
-                    best is None or score > self.best_f1
-                ):
-                    self.best_f1 = score
-                    self.val_threshold = row["val_threshold"]
-                    best = {"epoch": epoch, metric: score}
-                    self._save_best(row, run_metadata)
-                if best is not None and epoch - best["epoch"] >= self.patience:
-                    break
-        if best is None:
-            raise RuntimeError("No validation cutoff met the requested floor")
-        return best
+        self.best_epoch = row["epoch"]
+        self.best_f1 = score
+        self.val_threshold = row["val_threshold"]
