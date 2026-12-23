@@ -13,9 +13,7 @@ import json
 import random
 
 from datetime import datetime
-from torch.nn.functional import sigmoid
 from torch.nn.parallel import DistributedDataParallel
-from torch.nn.utils import clip_grad_norm_
 from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data.distributed import DistributedSampler
@@ -26,17 +24,18 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.optim as optim
 
+from neuron_proofreader.machine_learning import optimization
 from neuron_proofreader.utils import img_util, io_util, ml_util
 
 
 class Trainer:
     """
-    Trainer class for training a model to perform binary classifcation.
+    Train a binary classifier and log statistics and MIPs to TensorBoard.
 
     Attributes
     ----------
     best_f1 : float
-        Best F1 score achieved so far on valiation dataset.
+        Best F1 score achieved so far on the validation dataset.
     criterion : torch.nn.BCEWithLogitsLoss
         Loss function used during training.
     device : str, optional
@@ -172,7 +171,7 @@ class Trainer:
             val_stats = self.validate_step(val_dataloader, epoch)
             new_best = self.check_model_performance(val_stats, epoch)
 
-            # Report reuslts
+            # Report results
             print(f"\nEpoch {epoch}", ("- New Best!" if new_best else " "))
             self.report_stats(train_stats, is_train=True)
             self.report_stats(val_stats, is_train=False)
@@ -181,74 +180,47 @@ class Trainer:
             self.scheduler.step()
 
     def train_step(self, dataloader, epoch):
-        return self._run_epoch(dataloader, epoch, train=True)
+        """Optimize one epoch and report the training metrics."""
+        metrics = optimization.train_epoch(
+            self.model,
+            dataloader,
+            self.forward_pass,
+            self.optimizer,
+            self.scaler,
+        )
+        return self._report_epoch(metrics, epoch, "train_")
 
     def validate_step(self, dataloader, epoch):
-        return self._run_epoch(dataloader, epoch, train=False)
+        """Evaluate the model and optionally sample projections for review."""
+        if self.n_mips > 0:
+            io_util.mkdir(self.mips_dir, True)
+            n = len(dataloader.dataset)
+            self._mip_idxs = set(random.sample(range(n), min(self.n_mips, n)))
+        if self.n_mistake_mips > 0:
+            self._mistake_buf = []
+            self._mistake_seen = 0
 
-    def _run_epoch(self, dataloader, epoch, train):
-        """
-        Shared train/validation loop.
+        # Collect projections from the same pass as the validation metrics.
+        metrics = optimization.validate(
+            self.model, dataloader, self.forward_pass, self._collect_mips
+        )
+        stats = self._report_epoch(metrics, epoch, "val_")
+        if self.n_mistake_mips > 0:
+            self._flush_mistake_mips(epoch)
+        return stats
 
-        Parameters
-        ----------
-        dataloader : torch.utils.data.DataLoader
-            DataLoader for the dataset.
-        epoch : int
-            Current epoch index.
-        train : bool
-            If True, runs in training mode with optimizer steps.
-            If False, runs in eval mode with inference_mode.
+    def _collect_mips(self, x, y, logits, offset):
+        """Record sampled examples and a reservoir of mistakes."""
+        self._save_mips(x, y, logits, offset)
+        self._collect_mistakes(x, y, logits)
 
-        Returns
-        -------
-        stats : Dict[str, float]
-            Dictionary of aggregated metrics for the epoch.
-        """
-        prefix = "train_" if train else "val_"
-        idx_offset = 0
-
-        if train:
-            self.model.train()
-        else:
-            self.model.eval()
-            if self.n_mips > 0:
-                io_util.mkdir(self.mips_dir, True)
-                n = len(dataloader.dataset)
-                self._mip_idxs = set(random.sample(range(n), min(self.n_mips, n)))
-            if self.n_mistake_mips > 0:
-                self._mistake_buf = []
-                self._mistake_seen = 0
-
-        metrics = ml_util.BinaryMetricAccumulator()
-        for x, y in dataloader:
-            if train:
-                self.optimizer.zero_grad(set_to_none=True)
-                y, y_pred, loss = self.forward_pass(x, y)
-                self.scaler.scale(loss).backward()
-                self.scaler.unscale_(self.optimizer)
-                clip_grad_norm_(self.model.parameters(), max_norm=5.0)
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
-            else:
-                with torch.inference_mode():
-                    y, y_pred, loss = self.forward_pass(x, y)
-
-            scores = sigmoid(y_pred)
-            metrics.update(scores >= 0.5, y, loss, scores=scores)
-
-            if not train:
-                self._save_mips(x, y, y_pred, idx_offset)
-                self._collect_mistakes(x, y, y_pred)
-                idx_offset += len(y)
-
+    def _report_epoch(self, metrics, epoch, prefix):
+        """Apply the configured operating point and log the result."""
         stats = metrics.compute(
             min_recall=self.enforced_recall,
             min_precision=self.enforced_precision,
         )
         self.update_tensorboard(stats, epoch, prefix)
-        if not train and self.n_mistake_mips > 0:
-            self._flush_mistake_mips(epoch)
         return stats
 
     def forward_pass(self, x, y):
@@ -273,7 +245,9 @@ class Trainer:
         """
         x = self.to_device(x)
         y = y.to(self.device)
-        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=self.use_amp):
+        with torch.autocast(
+            device_type="cuda", dtype=torch.float16, enabled=self.use_amp
+        ):
             y_pred = self.model(x)
             loss = self.criterion(y_pred, y)
         return y, y_pred, loss
@@ -366,7 +340,9 @@ class Trainer:
         if self.n_mips == 0:
             return
 
-        batch_idxs = [i for i in range(len(y)) if i + idx_offset in self._mip_idxs]
+        batch_idxs = [
+            i for i in range(len(y)) if i + idx_offset in self._mip_idxs
+        ]
         if not batch_idxs:
             return
 
