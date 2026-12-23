@@ -4,8 +4,7 @@ Created on Wed July 25 16:00:00 2025
 @author: Anna Grim
 @email: anna.grim@alleninstitute.org
 
-Code for a custom class for training neural networks to perform neuron
-proofreading classification tasks.
+Shared optimization, training and validation for proofreading classifiers.
 
 """
 
@@ -14,8 +13,12 @@ import random
 
 from datetime import datetime
 from torch.nn.parallel import DistributedDataParallel
-from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts
-from torch.utils.tensorboard import SummaryWriter
+from torch.optim.lr_scheduler import (
+    CosineAnnealingLR,
+    CosineAnnealingWarmRestarts,
+    LinearLR,
+    SequentialLR,
+)
 from torch.utils.data.distributed import DistributedSampler
 
 import os
@@ -24,10 +27,75 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.optim as optim
 
-from neuron_proofreader.machine_learning import optimization
-from neuron_proofreader.utils import img_util, io_util, ml_util
+from neuron_proofreader.utils import ml_util
 
 
+# --- Shared optimization and epoch routines ---
+# Loaders yield (inputs, targets). Each task's forward pass handles device
+# transfer and returns (targets, logits, loss), including auxiliary losses.
+def adamw_with_warmup(model, epochs, *, min_lr, fine_tune=False):
+    """Use a lower LR for pretrained weights, then decay both rates."""
+    params = model.parameters()
+    if fine_tune:
+        params = [
+            {"params": model.fusion_parameters()},
+            {"params": model.backbone_parameters(), "lr": 1e-5},
+        ]
+    optimizer = optim.AdamW(params, lr=1e-4, weight_decay=0.01)
+
+    # Short runs use the full cosine schedule without warmup.
+    warmup = 5 if epochs > 5 else 0
+    cosine = CosineAnnealingLR(
+        optimizer, T_max=epochs - warmup, eta_min=min_lr
+    )
+    if not warmup:
+        return optimizer, cosine
+    linear = LinearLR(optimizer, start_factor=0.1, total_iters=warmup)
+    return optimizer, SequentialLR(
+        optimizer, [linear, cosine], milestones=[warmup]
+    )
+
+
+def train_epoch(
+    model, loader, forward_pass, optimizer, scaler, *, collect_scores=True
+):
+    """Update once per batch and optionally collect training predictions."""
+    model.train()
+    metrics = ml_util.BinaryMetricAccumulator()
+    for inputs, targets in loader:
+        # Unscale before clipping so the bound is independent of AMP.
+        optimizer.zero_grad(set_to_none=True)
+        labels, logits, loss = forward_pass(inputs, targets)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        scaler.step(optimizer)
+        scaler.update()
+
+        # Skip transferring scores to the CPU for loss-only training.
+        if collect_scores:
+            scores = logits.detach().sigmoid()
+            metrics.update(scores >= 0.5, labels, loss, scores=scores)
+        else:
+            metrics.update_loss(loss, labels.numel())
+    return metrics
+
+
+def validate(model, loader, forward_pass, on_batch=None):
+    """Accumulate validation scores in loader order for calibration."""
+    model.eval()
+    metrics = ml_util.BinaryMetricAccumulator()
+    for inputs, targets in loader:
+        with torch.inference_mode():
+            labels, logits, loss = forward_pass(inputs, targets)
+        scores = logits.sigmoid()
+        metrics.update(scores >= 0.5, labels, loss, scores=scores)
+        if on_batch is not None:
+            on_batch(inputs, labels, logits, metrics.n - len(labels))
+    return metrics
+
+
+# --- TensorBoard trainers ---
 class Trainer:
     """
     Train a binary classifier and log statistics and MIPs to TensorBoard.
@@ -54,8 +122,8 @@ class Trainer:
         Optimizer that is used during training.
     save_mistake_mips : bool, optional
         Indication of whether to save MIPs of mistakes.
-    scheduler : torch.optim.lr_scheduler.CosineAnnealingLR
-        Scheduler used to the adjust learning rate.
+    scheduler : torch.optim.lr_scheduler.CosineAnnealingWarmRestarts
+        Scheduler used to adjust the learning rate.
     writer : torch.utils.tensorboard.SummaryWriter
         Writer object that writes to a tensorboard.
     """
@@ -114,6 +182,10 @@ class Trainer:
             If True, enables automatic mixed precision (float16) training.
             Default is True.
         """
+        # Standalone epoch helpers do not require TensorBoard or cloud I/O.
+        from torch.utils.tensorboard import SummaryWriter
+        from neuron_proofreader.utils import io_util
+
         # Set experiment name
         if exp_name is None:
             exp_name = "session-" + datetime.today().strftime("%Y%m%d_%H%M")
@@ -181,7 +253,7 @@ class Trainer:
 
     def train_step(self, dataloader, epoch):
         """Optimize one epoch and report the training metrics."""
-        metrics = optimization.train_epoch(
+        metrics = train_epoch(
             self.model,
             dataloader,
             self.forward_pass,
@@ -193,6 +265,8 @@ class Trainer:
     def validate_step(self, dataloader, epoch):
         """Evaluate the model and optionally sample projections for review."""
         if self.n_mips > 0:
+            from neuron_proofreader.utils import io_util
+
             io_util.mkdir(self.mips_dir, True)
             n = len(dataloader.dataset)
             self._mip_idxs = set(random.sample(range(n), min(self.n_mips, n)))
@@ -201,7 +275,7 @@ class Trainer:
             self._mistake_seen = 0
 
         # Collect projections from the same pass as the validation metrics.
-        metrics = optimization.validate(
+        metrics = validate(
             self.model, dataloader, self.forward_pass, self._collect_mips
         )
         stats = self._report_epoch(metrics, epoch, "val_")
@@ -238,6 +312,8 @@ class Trainer:
 
         Returns
         -------
+        y : torch.Tensor
+            Targets on the training device.
         y_pred : torch.Tensor
             Model predictions.
         loss : torch.Tensor
@@ -346,6 +422,8 @@ class Trainer:
         if not batch_idxs:
             return
 
+        from neuron_proofreader.utils import img_util
+
         x = x["img"] if isinstance(x, dict) else x
         x = ml_util.to_cpu(x, True)
         for i in batch_idxs:
@@ -381,6 +459,8 @@ class Trainer:
         """
         Saves the buffered mistake MIPs for this epoch to disk.
         """
+        from neuron_proofreader.utils import img_util, io_util
+
         epoch_dir = os.path.join(self.mistake_mips_dir, f"epoch_{epoch:03d}")
         io_util.mkdir(epoch_dir)
         for i, (img, outcome) in enumerate(self._mistake_buf):
