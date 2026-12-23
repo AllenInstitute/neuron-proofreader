@@ -10,7 +10,7 @@ Convolutional classifiers and image encoders for 3D proofreading patches.
 from functools import partial
 import json
 from pathlib import Path
-from typing import Sequence
+from typing import Optional, Sequence
 
 import torch
 from torch import nn
@@ -289,14 +289,18 @@ class ResNet3D18(VisionModel):
             raise ValueError("Expected a resnet3d checkpoint")
         return cls(**kwargs)
 
-    def load_classifier_weights(self, state_dict, readout: nn.Linear):
-        """Warm-start a headless encoder and separate binary readout."""
+    def load_classifier_weights(
+        self, state_dict, readout: Optional[nn.Linear]
+    ):
+        """Restore the backbone and, if requested, its binary readout."""
         if self.head is not None:
             raise ValueError("Separate readout requires include_head=False")
         backbone = {
             k: v for k, v in state_dict.items() if not k.startswith("head.")
         }
         self.load_state_dict(backbone)
+        if readout is None:
+            return
         readout.load_state_dict(
             {
                 "weight": state_dict["head.3.weight"],
