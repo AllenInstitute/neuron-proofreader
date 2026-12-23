@@ -162,14 +162,14 @@ class StagedTrainer(Trainer):
         self.best_epoch = None
         with (self.directory / "metrics.jsonl").open("w") as log:
             for epoch in range(first_epoch, self.max_epochs):
-                row = {"epoch": epoch}
+                metrics = {"epoch": epoch}
                 if epoch >= 0:
-                    row.update(self.train_step(train_loader, epoch))
-                row.update(self.val_step(val_loader, epoch))
-                self._log_epoch(log, row)
+                    metrics.update(self.train_step(train_loader, epoch))
+                metrics.update(self.val_step(val_loader, epoch))
+                self._log_epoch(log, metrics)
 
                 # Patience starts only after the first feasible checkpoint.
-                self._save_if_improved(row, run_metadata)
+                self._save_if_improved(metrics, run_metadata)
                 if self.best_epoch is None:
                     continue
                 if epoch - self.best_epoch >= self.patience:
@@ -183,16 +183,16 @@ class StagedTrainer(Trainer):
         """Train for one epoch, advance the scheduler and report mean loss."""
         if self.freeze_epochs:
             self.model.set_backbones_frozen(epoch < self.freeze_epochs)
-        metrics = self.train_epoch(_batches(loader), collect_scores=False)
-        if not metrics.n:
+        accumulator = self.train_epoch(_batches(loader), collect_scores=False)
+        if not accumulator.n:
             raise ValueError("Training loader yielded no examples")
         self.scheduler.step()
-        return {"train_loss": metrics.loss / metrics.n}
+        return {"train_loss": accumulator.loss / accumulator.n}
 
     def val_step(self, loader, epoch: int) -> dict:
         """Calibrate a cutoff and score it using validation data alone."""
-        metrics = self.val_epoch(_batches(loader))
-        stats = metrics.compute(
+        accumulator = self.val_epoch(_batches(loader))
+        stats = accumulator.compute(
             min_recall=self.enforced_recall,
             min_precision=self.enforced_precision,
         )
@@ -203,14 +203,14 @@ class StagedTrainer(Trainer):
 
         # Infeasible floors have no threshold and cannot win.
         score = self._checkpoint_f1(stats, epoch)
-        row = {"val_loss": stats["loss"], self.metric: score}
+        metrics = {"val_loss": stats["loss"], self.metric: score}
         if self.enforced_recall is not None:
-            row["enforced_recall"] = self.enforced_recall
+            metrics["enforced_recall"] = self.enforced_recall
         else:
-            row["enforced_precision"] = self.enforced_precision
+            metrics["enforced_precision"] = self.enforced_precision
         if score is not None:
-            row["val_threshold"] = stats["threshold"]
-        return row
+            metrics["val_threshold"] = stats["threshold"]
+        return metrics
 
     # --- Model inputs and losses ---
     def _model_inputs(self, inputs):
@@ -251,18 +251,18 @@ class StagedTrainer(Trainer):
         return logits, loss
 
     # --- Reporting and checkpoints ---
-    def _log_epoch(self, log, row):
-        """Write the full metrics row and print the selection score."""
-        print(json.dumps(row), file=log, flush=True)
+    def _log_epoch(self, log, metrics):
+        """Log the epoch metrics and print the selection score."""
+        print(json.dumps(metrics), file=log, flush=True)
         print(
-            f"{self.model_name} epoch {row['epoch']}: "
-            f"val {self.metric}={row[self.metric]}",
+            f"{self.model_name} epoch {metrics['epoch']}: "
+            f"val {self.metric}={metrics[self.metric]}",
             flush=True,
         )
 
-    def _save_if_improved(self, row, run_metadata):
+    def _save_if_improved(self, metrics, run_metadata):
         """Save the first feasible epoch and any strict F1 improvements."""
-        score = row[self.metric]
+        score = metrics[self.metric]
         if score is None:
             return
         if self.best_epoch is not None and score <= self.best_f1:
@@ -270,7 +270,9 @@ class StagedTrainer(Trainer):
 
         # Keep the previous checkpoint until the write succeeds.
         state = dict(
-            row, config=self.model.config, state_dict=self.model.state_dict()
+            metrics,
+            config=self.model.config,
+            state_dict=self.model.state_dict(),
         )
         if run_metadata is not None:
             state["run"] = run_metadata
@@ -278,6 +280,6 @@ class StagedTrainer(Trainer):
         torch.save(state, tmp)
         tmp.replace(self.directory / "best.pth")
 
-        self.best_epoch = row["epoch"]
+        self.best_epoch = metrics["epoch"]
         self.best_f1 = score
-        self.val_threshold = row["val_threshold"]
+        self.val_threshold = metrics["val_threshold"]
