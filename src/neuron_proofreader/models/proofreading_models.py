@@ -4,54 +4,205 @@ Created on Fri Aug 15 12:00:00 2026
 @author: Anna Grim
 @email: anna.grim@alleninstitute.org
 
-Split correction with MultimodalArborist and the proposal graph head.
-MergeModel is retained for earlier concatenation-based merge checkpoints.
+Merge detection and split correction heads for MultimodalArborist.
 """
 
-from arborist.models.transformer import BaseModel
-from torch_geometric import nn as nn_geometric
+from collections.abc import Mapping
 
+from arborist.models.transformer import BaseModel
 import torch
 import torch.nn as nn
+from torch_geometric import nn as nn_geometric
 
-from neuron_proofreader.models.encoders import MultimodalEncoder, VisionEncoder
-from neuron_proofreader.models.multimodal_arborist import MultimodalArborist
+from neuron_proofreader.models.encoders import MultimodalEncoder
+from neuron_proofreader.models.multimodal_arborist import (
+    MultimodalArborist,
+    MultimodalFeatures,
+    unpack_checkpoint,
+)
 from neuron_proofreader.utils.ml_util import FeedForwardNet
 
-# GATv2Conv layers are lazy, so checkpoints may hold uninitialized parameters
+# GATv2Conv layers are lazy, so checkpoints may hold uninitialized parameters.
 torch.serialization.add_safe_globals(
     [torch.nn.parameter.UninitializedParameter]
 )
 
 
-class MergeModel(BaseModel):
-    """Concatenation-based merge classifier for legacy runs and builders."""
+class ProofreadingModel(BaseModel):
+    """Common encoder construction, fine-tuning and task checkpoint I/O."""
 
-    def __init__(self, patch_shape, dropout=0.1, **encoder_kwargs):
-        """Reconstruct the original image/graph encoder and MLP readout."""
+    modality = "image_graph"
+
+    def __init__(self, patch_shape, encoder, **encoder_kwargs):
+        """Use the supplied encoder or build one from patch settings."""
         super().__init__()
-        self.config = {
-            "patch_shape": tuple(patch_shape),
-            "dropout": dropout,
-            **encoder_kwargs,
-        }
-        self.encoder = MultimodalEncoder(**self.config)
-        self.drop = nn.Dropout(dropout)
-        self.head = FeedForwardNet(self.encoder.embed_dim, 1, 3)
+        if encoder is None:
+            if patch_shape is None:
+                raise ValueError("Provide an encoder or patch_shape")
+            encoder = MultimodalArborist.from_patch_shape(
+                patch_shape, **encoder_kwargs
+            )
+        elif patch_shape is not None or encoder_kwargs:
+            raise ValueError("An encoder already defines its input settings")
 
-    def forward(self, x):
-        """Score a batch of merge sites."""
-        features = self.encoder(x["img"], x["tree_sample"])
-        return self.head(self.drop(features))
+        self.encoder = encoder
+        self._backbones_frozen = False
+        if isinstance(encoder, MultimodalEncoder):
+            self.config = dict(encoder.config)
+        else:
+            self.config = {
+                "model_type": self.model_type,
+                "encoder": encoder.config,
+            }
+
+    # --- Fine-tuning ---
+    def _backbone_modules(self):
+        """Modules initialized from unimodal pretraining."""
+        return self.encoder.vision, self.encoder.arborist
+
+    def backbone_parameters(self):
+        """Yield pretrained parameters for the lower learning rate."""
+        for module in self._backbone_modules():
+            yield from module.parameters()
+
+    def fusion_parameters(self):
+        """Yield interaction layers and newly initialized task parameters."""
+        backbone_ids = {id(p) for p in self.backbone_parameters()}
+        for param in self.parameters():
+            if id(param) not in backbone_ids:
+                yield param
+
+    def set_backbones_frozen(self, frozen: bool) -> None:
+        """Freeze pretrained weights and their batch statistics together."""
+        self._backbones_frozen = frozen
+        for module in self._backbone_modules():
+            module.requires_grad_(not frozen)
+            module.train(self.training and not frozen)
+
+    def train(self, mode: bool = True):
+        """Keep frozen batch normalization and dropout in evaluation mode."""
+        super().train(mode)
+        if self._backbones_frozen:
+            for module in self._backbone_modules():
+                module.eval()
+        return self
+
+    # --- Checkpoints ---
+    @classmethod
+    def load(cls, path, map_location="cpu", *, vision_factory=None):
+        """Restore this task's encoder and head from one checkpoint."""
+        state = torch.load(path, map_location=map_location, weights_only=True)
+        return cls.from_checkpoint(state, vision_factory=vision_factory)
+
+    @classmethod
+    def from_checkpoint(cls, state, *, vision_factory=None):
+        """Restore a task without reading its checkpoint twice."""
+        cfg, weights = unpack_checkpoint(state)
+        kind = cfg.pop("model_type", None)
+        if kind == cls.model_type:
+            encoder = MultimodalArborist.from_config(
+                cfg.pop("encoder"), vision_factory=vision_factory
+            )
+            model = cls(encoder=encoder, **cfg)
+        elif kind is None and "patch_shape" in cfg:
+            # Older concatenation models stored encoder settings inline.
+            head = {
+                k: cfg.pop(k)
+                for k in ("gnn_hidden_dim", "gnn_n_layers", "split_heads")
+                if k in cfg
+            }
+            model = cls(encoder=MultimodalEncoder(**cfg), **head)
+        else:
+            raise ValueError(f"Expected {cls.model_type}, got {kind!r}")
+        model.load_state_dict(weights)
+        return model
 
 
-class SplitModel(BaseModel):
-    """Apply a proposal graph head to MultimodalArborist features.
+class MergeHead(nn.Module):
+    """Learn a residual correction to two pretrained classifier logits."""
 
-    Supply a headless encoder directly, use from_merge to initialize from a
-    trained detector, or pass patch_shape and the usual encoder settings to
-    train from scratch. The split-specific inputs stay out of the backbone.
-    """
+    def __init__(self, img_dim, tree_dim, feature_dim, dropout):
+        """Start at the mean of the image and tree logits."""
+        super().__init__()
+        self.img_drop = nn.Dropout(dropout)
+        self.img_head = nn.Linear(img_dim, 1)
+        self.tree_head = nn.Linear(tree_dim, 1)
+        self.fusion_weights = nn.Parameter(torch.tensor([0.5, 0.5]))
+        self.fusion_head = nn.Sequential(
+            nn.Linear(feature_dim, 2 * tree_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(2 * tree_dim, 1),
+        )
+        nn.init.zeros_(self.fusion_head[-1].weight)
+        nn.init.zeros_(self.fusion_head[-1].bias)
+
+    def forward(self, features: MultimodalFeatures):
+        """Return the combined logit and the two auxiliary logits."""
+        with torch.amp.autocast("cuda", enabled=False):
+            img = self.img_head(self.img_drop(features.img))
+            tree = self.tree_head(features.tree)
+            fused = (
+                self.fusion_weights[0] * img
+                + self.fusion_weights[1] * tree
+                + self.fusion_head(features.fused)
+            )
+            return fused, img, tree
+
+
+class MergeModel(ProofreadingModel):
+    """Score merge sites with a residual classification head."""
+
+    model_type = "multimodal_arborist_merge"
+
+    def __init__(
+        self, patch_shape=None, dropout=None, *, encoder=None, **encoder_kwargs
+    ):
+        """Attach only the merge readouts to the encoder."""
+        if dropout is not None:
+            encoder_kwargs["dropout"] = dropout
+        super().__init__(patch_shape, encoder, **encoder_kwargs)
+        encoder = self.encoder
+        if isinstance(encoder, MultimodalEncoder):
+            self.drop = nn.Dropout(encoder.config["dropout"])
+            self.head = FeedForwardNet(encoder.embed_dim, 1, 3)
+        else:
+            self.head = MergeHead(
+                encoder.vision.feature_dim,
+                encoder.arborist.embed_dim,
+                encoder.feature_dim,
+                encoder.config["dropout"],
+            )
+
+    def _backbone_modules(self):
+        """Freeze the pretrained classifiers with their encoders."""
+        modules = super()._backbone_modules()
+        if isinstance(self.head, MergeHead):
+            return (
+                *modules,
+                self.head.img_drop,
+                self.head.img_head,
+                self.head.tree_head,
+            )
+        return modules
+
+    def forward(self, x, tree_samples=None):
+        """Accept a proofreader batch or an image tensor and trees."""
+        if isinstance(x, Mapping):
+            x, tree_samples = x["img"], x["tree_sample"]
+        if isinstance(self.encoder, MultimodalEncoder):
+            return self.head(self.drop(self.encoder(x, tree_samples)))
+        return self.forward_with_aux(x, tree_samples)[0]
+
+    def forward_with_aux(self, img, tree_samples):
+        """Expose the auxiliary logits for unimodal training losses."""
+        return self.head(self.encoder(img, tree_samples))
+
+
+class SplitModel(ProofreadingModel):
+    """Score proposed connections with a proposal graph attention head."""
+
+    model_type = "multimodal_arborist_split"
 
     def __init__(
         self,
@@ -63,123 +214,31 @@ class SplitModel(BaseModel):
         encoder=None,
         **encoder_kwargs,
     ):
-        """Build the encoder once and attach only the split readout."""
-        super().__init__()
-        if encoder is None:
-            if patch_shape is None:
-                raise ValueError("Provide patch_shape or a headless encoder")
-            encoder = self._build_encoder(patch_shape, **encoder_kwargs)
-        elif patch_shape is not None or encoder_kwargs:
-            raise ValueError("An encoder already defines its input settings")
-
-        # Older checkpoints use concatenated embeddings, not interactions.
-        self.encoder = encoder
-        if isinstance(encoder, MultimodalEncoder):
-            self.config = dict(encoder.config)
-            feature_dim = encoder.embed_dim
-        else:
-            if encoder.include_head:
-                raise ValueError(
-                    "Use include_head=False or SplitModel.from_merge"
-                )
-            self.config = {
-                "model_type": "multimodal_arborist_split",
-                "encoder": encoder.config,
-            }
-            feature_dim = encoder.feature_dim
-
-        # One extra scalar encodes the proposed gap length.
+        """Attach only the split head, with one extra gap-length input."""
+        super().__init__(patch_shape, encoder, **encoder_kwargs)
         self.config.update(
             gnn_hidden_dim=gnn_hidden_dim,
             gnn_n_layers=gnn_n_layers,
             split_heads=split_heads,
         )
+        dim = (
+            self.encoder.embed_dim
+            if isinstance(self.encoder, MultimodalEncoder)
+            else self.encoder.feature_dim
+        )
         self.head = SplitHead(
-            feature_dim + 1,
+            dim + 1,
             hidden_dim=gnn_hidden_dim,
             heads=split_heads,
             n_layers=gnn_n_layers,
         )
 
-    @staticmethod
-    def _build_encoder(
-        patch_shape,
-        img_embed_dim=96,
-        arborist_latent_dim=64,
-        arborist_kwargs=None,
-        dropout=0.1,
-        modality_dropout=0.2,
-        **vision_kwargs,
-    ):
-        """Build the shared encoder from a training script's settings."""
-        vision = VisionEncoder(
-            patch_shape, img_embed_dim, dropout, **vision_kwargs
-        )
-        tree = {
-            **MultimodalArborist.DEFAULT_ARBORIST_KWARGS,
-            "curve_latent_dim": arborist_latent_dim,
-            **(arborist_kwargs or {}),
-        }
-        return MultimodalArborist(
-            vision,
-            arborist_kwargs=tree,
-            dropout=dropout,
-            modality_dropout=modality_dropout,
-            include_head=False,
-        )
-
-    @classmethod
-    def from_merge(
-        cls,
-        merge,
-        gnn_hidden_dim=96,
-        gnn_n_layers=3,
-        split_heads=4,
-        *,
-        vision_factory=None,
-    ):
-        """Copy trained features without modifying the merge detector."""
-        config = {**merge.config, "include_head": False}
-        encoder = MultimodalArborist.from_config(
-            config, vision_factory=vision_factory
-        )
-        state = merge.state_dict()
-        encoder.load_state_dict({k: state[k] for k in encoder.state_dict()})
-        return cls(
-            encoder=encoder,
-            gnn_hidden_dim=gnn_hidden_dim,
-            gnn_n_layers=gnn_n_layers,
-            split_heads=split_heads,
-        )
-
-    @classmethod
-    def load(cls, path, map_location="cpu", *, vision_factory=None):
-        """Load a split checkpoint without requiring the original merge run."""
-        state = torch.load(path, map_location=map_location, weights_only=True)
-        cfg = dict(state["config"])
-        kind = cfg.pop("model_type", None)
-        if kind == "multimodal_arborist_split":
-            encoder = MultimodalArborist.from_config(
-                cfg.pop("encoder"), vision_factory=vision_factory
-            )
-        elif kind is None and "patch_shape" in cfg:
-            # Legacy split checkpoints stored the encoder settings inline.
-            head = {
-                k: cfg.pop(k)
-                for k in ("gnn_hidden_dim", "gnn_n_layers", "split_heads")
-            }
-            encoder = MultimodalEncoder(**cfg)
-            cfg = head
-        else:
-            raise ValueError("Expected a split model checkpoint")
-        model = cls(encoder=encoder, **cfg)
-        model.load_state_dict(state["state_dict"])
-        return model
-
     def forward(self, x):
         """Return one connection logit per proposal in the graph batch."""
         trees = x["tree_samples"]
         features = self.encoder(x["img"], trees)
+        if isinstance(features, MultimodalFeatures):
+            features = features.fused
         length = proposal_length_feature(
             trees, features.device, features.dtype
         )
