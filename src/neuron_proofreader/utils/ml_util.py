@@ -9,6 +9,7 @@ models.
 
 """
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 
 import torch
@@ -186,8 +187,28 @@ class BinaryMetricAccumulator:
 
 
 # --- Data Structures ---
+_LEGACY_GRAPH_KEYS = ("tree_sample", "tree_samples")
+
+
+def graph_input(inputs):
+    """Read graph-only lists or batches from current and older loaders."""
+    if not isinstance(inputs, Mapping):
+        return inputs
+    if "graph" not in inputs:
+        for key in _LEGACY_GRAPH_KEYS:
+            if key in inputs:
+                return inputs[key]
+    return inputs["graph"]
+
+
 class TensorDict(dict):
     """Model inputs with tensor transfer and pinning for nested values."""
+
+    def __missing__(self, key):
+        """Allow older capsules to index graph data without duplicate keys."""
+        if key in _LEGACY_GRAPH_KEYS and "graph" in self:
+            return self["graph"]
+        raise KeyError(key)
 
     def to(self, device, non_blocking=False):
         """Return a new input dictionary on the requested device."""

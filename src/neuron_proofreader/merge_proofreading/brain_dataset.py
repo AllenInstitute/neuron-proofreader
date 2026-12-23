@@ -74,7 +74,7 @@ class BrainDataset:
         self.ignore_fragments = set()
         self._branching_nodes = None
         self._all_nodes = None
-        self._tree_cache = {}
+        self._graph_cache = {}
 
         # Restore a frozen site pool or snap the original annotations.
         if cache is not None and cache.has_sites():
@@ -185,29 +185,29 @@ class BrainDataset:
 
         # Graph only
         if modality == "graph":
-            return None, self._load_tree(node, graph_transform), label
+            return None, self._load_graph_sample(node, graph_transform), label
 
         # Multimodal (image + graph)
-        patches, tree = self._load_multimodal(node, graph_transform)
-        return patches, tree, label
+        patches, graph_sample = self._load_multimodal(node, graph_transform)
+        return patches, graph_sample, label
 
-    def _can_cache_tree(self, graph_transform):
-        """Returns True when fixed sites allow reusing unaugmented trees."""
+    def _can_cache_graph(self, graph_transform):
+        """Returns True when fixed sites allow reusing unaugmented graphs."""
         return self.random_nonmerge_site_prob == 0 and (
             graph_transform is None
             or isinstance(graph_transform, TreeSampleTransforms)
         )
 
-    def _load_tree(self, node, graph_transform):
+    def _load_graph_sample(self, node, graph_transform):
         """Extracts a TreeSample for node, caching fixed sites when safe."""
         # Fast path: reuse cached TreeSample
-        if self._can_cache_tree(graph_transform):
-            tree = self._tree_cache.get(node)
-            if tree is None:
+        if self._can_cache_graph(graph_transform):
+            sample = self._graph_cache.get(node)
+            if sample is None:
                 subgraph = self.rooted_subgraph(node, self.subgraph_depth)
-                tree = subgraph_to_tree_sample(subgraph, 0)
-                self._tree_cache[node] = tree
-            return graph_transform(tree) if graph_transform else tree
+                sample = subgraph_to_tree_sample(subgraph, 0)
+                self._graph_cache[node] = sample
+            return graph_transform(sample) if graph_transform else sample
 
         # Extract and augment subgraph on the fly
         subgraph = self.rooted_subgraph(node, self.subgraph_depth)
@@ -218,24 +218,26 @@ class BrainDataset:
     def _load_multimodal(self, node, graph_transform):
         """Loads image patch and TreeSample without redundant graph BFS."""
         # Fast path: reuse cached TreeSample when fixed
-        if self._can_cache_tree(graph_transform):
-            if node in self._tree_cache:
+        if self._can_cache_graph(graph_transform):
+            if node in self._graph_cache:
                 _, patches = self.patch_loader(node)
-                tree = self._tree_cache[node]
+                sample = self._graph_cache[node]
             else:
-                _, patches, tree = self.patch_loader(
+                _, patches, sample = self.patch_loader(
                     node, subgraph_radius=self.subgraph_depth
                 )
-                self._tree_cache[node] = tree
-            return patches, graph_transform(tree) if graph_transform else tree
+                self._graph_cache[node] = sample
+            return patches, (
+                graph_transform(sample) if graph_transform else sample
+            )
 
         # Single subgraph pass shared between mask and TreeSample
-        _, patches, tree = self.patch_loader(
+        _, patches, graph_sample = self.patch_loader(
             node,
             subgraph_radius=self.subgraph_depth,
             graph_transform=graph_transform,
         )
-        return patches, tree
+        return patches, graph_sample
 
     def get_site(self, idx):
         """Resolve a signed epoch index to a graph node and binary label."""

@@ -182,24 +182,24 @@ class ThreadedDataLoader(DataLoader):
         n = len(futures)
         y = self._y_buf[:n]
         imgs = None if self._x_buf is None else self._x_buf[:n]
-        tree_samples = []
+        graphs = []
         for i, future in enumerate(futures):
-            patch, tree, y[i] = future.result()
+            patch, graph, y[i] = future.result()
             if imgs is not None:
                 imgs[i] = patch
-            if tree is not None:
-                tree_samples.append(tree)
+            if graph is not None:
+                graphs.append(graph)
 
         # Convert labels and pin on CUDA for async host-to-device transfer
         y = self._to_tensor(y)
         if self.modality == "graph":
-            return tree_samples, y
+            return graphs, y
 
         # Convert image batch and pack multimodal output
         imgs = self._to_tensor(imgs)
         if self.modality == "image":
             return imgs, y
-        batch = ml_util.TensorDict({"img": imgs, "tree_sample": tree_samples})
+        batch = ml_util.TensorDict(img=imgs, graph=graphs)
         return batch, y
 
     @staticmethod

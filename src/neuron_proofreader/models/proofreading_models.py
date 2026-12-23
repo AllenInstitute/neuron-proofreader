@@ -20,7 +20,7 @@ from neuron_proofreader.models.multimodal_arborist import (
     MultimodalFeatures,
     unpack_checkpoint,
 )
-from neuron_proofreader.utils.ml_util import FeedForwardNet
+from neuron_proofreader.utils.ml_util import FeedForwardNet, graph_input
 
 # GATv2Conv layers are lazy, so checkpoints may hold uninitialized parameters.
 torch.serialization.add_safe_globals(
@@ -121,18 +121,18 @@ class ProofreadingModel(BaseModel):
 class MergeHead(nn.Module):
     """Learn a residual correction to two pretrained classifier logits."""
 
-    def __init__(self, img_dim, tree_dim, feature_dim, dropout):
-        """Start at the mean of the image and tree logits."""
+    def __init__(self, img_dim, graph_dim, feature_dim, dropout):
+        """Start at the mean of the image and graph logits."""
         super().__init__()
         self.img_drop = nn.Dropout(dropout)
         self.img_head = nn.Linear(img_dim, 1)
-        self.tree_head = nn.Linear(tree_dim, 1)
+        self.graph_head = nn.Linear(graph_dim, 1)
         self.fusion_weights = nn.Parameter(torch.tensor([0.5, 0.5]))
         self.fusion_head = nn.Sequential(
-            nn.Linear(feature_dim, 2 * tree_dim),
+            nn.Linear(feature_dim, 2 * graph_dim),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(2 * tree_dim, 1),
+            nn.Linear(2 * graph_dim, 1),
         )
         nn.init.zeros_(self.fusion_head[-1].weight)
         nn.init.zeros_(self.fusion_head[-1].bias)
@@ -141,13 +141,13 @@ class MergeHead(nn.Module):
         """Return the combined logit and the two auxiliary logits."""
         with torch.amp.autocast("cuda", enabled=False):
             img = self.img_head(self.img_drop(features.img))
-            tree = self.tree_head(features.tree)
+            graph = self.graph_head(features.graph)
             fused = (
                 self.fusion_weights[0] * img
-                + self.fusion_weights[1] * tree
+                + self.fusion_weights[1] * graph
                 + self.fusion_head(features.fused)
             )
-            return fused, img, tree
+            return fused, img, graph
 
 
 class MergeModel(ProofreadingModel):
@@ -182,21 +182,21 @@ class MergeModel(ProofreadingModel):
                 *modules,
                 self.head.img_drop,
                 self.head.img_head,
-                self.head.tree_head,
+                self.head.graph_head,
             )
         return modules
 
-    def forward(self, x, tree_samples=None):
-        """Accept a proofreader batch or an image tensor and trees."""
+    def forward(self, x, graph=None):
+        """Accept a proofreader batch or an image tensor and graphs."""
         if isinstance(x, Mapping):
-            x, tree_samples = x["img"], x["tree_sample"]
+            x, graph = x["img"], graph_input(x)
         if isinstance(self.encoder, MultimodalEncoder):
-            return self.head(self.drop(self.encoder(x, tree_samples)))
-        return self.forward_with_aux(x, tree_samples)[0]
+            return self.head(self.drop(self.encoder(x, graph)))
+        return self.forward_with_aux(x, graph)[0]
 
-    def forward_with_aux(self, img, tree_samples):
+    def forward_with_aux(self, img, graph):
         """Expose the auxiliary logits for unimodal training losses."""
-        return self.head(self.encoder(img, tree_samples))
+        return self.head(self.encoder(img, graph))
 
 
 class SplitModel(ProofreadingModel):
@@ -235,26 +235,26 @@ class SplitModel(ProofreadingModel):
 
     def forward(self, x):
         """Return one connection logit per proposal in the graph batch."""
-        trees = x["tree_samples"]
-        features = self.encoder(x["img"], trees)
+        graph = graph_input(x)
+        features = self.encoder(x["img"], graph)
         if isinstance(features, MultimodalFeatures):
             features = features.fused
         length = proposal_length_feature(
-            trees, features.device, features.dtype
+            graph, features.device, features.dtype
         )
         proposals = torch.cat([features, length], dim=1)
         return self.head(proposals, x["edge_index_dict"], x["n_branches"])
 
 
 # --- Split head
-def proposal_length_feature(tree_samples, device, dtype=torch.float32):
+def proposal_length_feature(graph, device, dtype=torch.float32):
     """
     Log-scaled proposal length, one scalar per sample.
 
     Parameters
     ----------
-    tree_samples : List[TreeSample]
-        Samples produced by ProposalTreeFeatureExtractor.
+    graph : List[TreeSample]
+        Samples produced by ProposalGraphFeatureExtractor.
 
     Returns
     -------
@@ -262,7 +262,7 @@ def proposal_length_feature(tree_samples, device, dtype=torch.float32):
         Shape (n_samples, 1), values log1p(length_in_microns).
     """
     lengths = torch.tensor(
-        [s.proposal_length for s in tree_samples], device=device, dtype=dtype
+        [s.proposal_length for s in graph], device=device, dtype=dtype
     )
     return torch.log1p(lengths).unsqueeze(1)
 

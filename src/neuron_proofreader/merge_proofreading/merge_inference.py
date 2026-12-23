@@ -41,6 +41,16 @@ from neuron_proofreader.merge_proofreading.search_datasets import (
 )
 from neuron_proofreader.utils import img_util, io_util, ml_util, util
 
+__all__ = [
+    "DenseSearchDataset",
+    "HighRiskMergeProofreader",
+    "MLMergeProofreader",
+    "MergeProofreader",
+    "SomaMergeProofreader",
+    "SparseSearchDataset",
+    "multimodal_collate",
+]
+
 
 class MergeProofreader(ABC):
     """
@@ -241,7 +251,7 @@ class MLMergeProofreader(MergeProofreader):
         x : torch.Tensor or dict
             For unimodal models: tensor of shape (N, 2, M, M, M).
             For multimodal models: dict with keys "img" (tensor) and
-            "tree_sample" (List[TreeSample]).
+            "graph" (List[TreeSample]).
 
         Returns
         -------

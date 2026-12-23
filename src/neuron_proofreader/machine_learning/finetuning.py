@@ -21,13 +21,13 @@ from neuron_proofreader.models.proofreading_models import (
     SplitModel,
 )
 from neuron_proofreader.models.vision_models import ResNet3D18, VisionModel
-from neuron_proofreader.utils.ml_util import inference_autocast
+from neuron_proofreader.utils.ml_util import graph_input, inference_autocast
 
 
 def warm_start(
     model_factory: Callable[..., ProofreadingModel],
     vision: dict,
-    morphology: dict,
+    graph: dict,
 ) -> ProofreadingModel:
     """Build either task from pretrained ResNet and Arborist classifiers.
 
@@ -39,17 +39,17 @@ def warm_start(
         {**vision["config"], "include_head": False}
     )
     encoder = MultimodalArborist(
-        backbone, arborist_kwargs=morphology["config"]["arborist"]
+        backbone, arborist_kwargs=graph["config"]["arborist"]
     )
     model = model_factory(encoder=encoder)
 
     # Transfer readouts only if the chosen head uses unimodal logits.
-    img_head = tree_head = None
+    img_head = graph_head = None
     if isinstance(model.head, MergeHead):
-        img_head, tree_head = model.head.img_head, model.head.tree_head
+        img_head, graph_head = model.head.img_head, model.head.graph_head
     backbone.load_classifier_weights(vision["state_dict"], img_head)
     ArboristClassifier.load_classifier_weights(
-        encoder.arborist, tree_head, morphology["state_dict"]
+        encoder.arborist, graph_head, graph["state_dict"]
     )
     return model
 
@@ -220,9 +220,7 @@ class StagedTrainer(Trainer):
         if isinstance(self.model, VisionModel):
             return inputs["img"]
         if isinstance(self.model, ArboristClassifier):
-            if "tree_samples" in inputs:
-                return inputs["tree_samples"]
-            return inputs["tree_sample"]
+            return graph_input(inputs)
         return inputs
 
     def forward_pass(self, inputs, labels):
@@ -242,12 +240,12 @@ class StagedTrainer(Trainer):
 
     def _merge_loss_with_aux(self, inputs, labels):
         """Give each unimodal classifier half the weight of the fused one."""
-        logits, img_logits, tree_logits = self.model.forward_with_aux(
-            inputs["img"], inputs["tree_sample"]
+        logits, img_logits, graph_logits = self.model.forward_with_aux(
+            inputs["img"], graph_input(inputs)
         )
         img_loss = self.criterion(img_logits, labels)
-        tree_loss = self.criterion(tree_logits, labels)
-        loss = self.criterion(logits, labels) + 0.5 * (img_loss + tree_loss)
+        graph_loss = self.criterion(graph_logits, labels)
+        loss = self.criterion(logits, labels) + 0.5 * (img_loss + graph_loss)
         return logits, loss
 
     # --- Reporting and checkpoints ---
