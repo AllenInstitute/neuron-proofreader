@@ -45,10 +45,10 @@ class ArboristClassifier(BaseModel):
     @staticmethod
     def load_classifier_weights(
         encoder: ArboristEncoder,
-        head: nn.Linear,
+        head: nn.Linear | None,
         state: Mapping[str, torch.Tensor],
     ) -> None:
-        """Load a pretrained classifier into the two modules used by fusion."""
+        """Restore the encoder and, if requested, its binary readout."""
         encoder_state, head_state = {}, {}
         for key, value in state.items():
             if key.startswith("head."):
@@ -59,7 +59,8 @@ class ArboristClassifier(BaseModel):
                 if not key.startswith("arborist.graph_transformer.broadcast."):
                     encoder_state[key] = value
         encoder.load_state_dict(encoder_state)
-        head.load_state_dict(head_state)
+        if head is not None:
+            head.load_state_dict(head_state)
 
 
 def _encoder_key(key: str) -> str:
