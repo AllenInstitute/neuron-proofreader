@@ -161,10 +161,10 @@ class Trainer:
         for epoch in range(self.max_epochs):
             if isinstance(sampler, DistributedSampler):
                 sampler.set_epoch(epoch)
-            training = self.train_epoch(train_dataloader)
-            validation = self.validate_epoch(val_dataloader)
+            train_metrics = self.train_epoch(train_dataloader)
+            val_metrics = self.val_epoch(val_dataloader)
             if main_rank:
-                self._report_epoch(training, validation, epoch)
+                self._report_epoch(train_metrics, val_metrics, epoch)
             self.scheduler.step()
 
     def train_epoch(
@@ -191,7 +191,7 @@ class Trainer:
                 metrics.update_loss(loss, labels.numel())
         return metrics
 
-    def validate_epoch(self, dataloader) -> ml_util.BinaryMetricAccumulator:
+    def val_epoch(self, dataloader) -> ml_util.BinaryMetricAccumulator:
         """Accumulate validation scores for reporting and calibration."""
         self.model.eval()
         metrics = ml_util.BinaryMetricAccumulator()
@@ -202,13 +202,13 @@ class Trainer:
             metrics.update(scores >= 0.5, labels, loss, scores=scores)
         return metrics
 
-    def _report_epoch(self, training, validation, epoch):
+    def _report_epoch(self, train_metrics, val_metrics, epoch):
         """Log both splits and select checkpoints on validation only."""
-        train_stats = training.compute(
+        train_stats = train_metrics.compute(
             min_recall=self.enforced_recall,
             min_precision=self.enforced_precision,
         )
-        val_stats = validation.compute(
+        val_stats = val_metrics.compute(
             min_recall=self.enforced_recall,
             min_precision=self.enforced_precision,
         )
