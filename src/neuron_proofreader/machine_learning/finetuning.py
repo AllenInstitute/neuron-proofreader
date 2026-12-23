@@ -164,10 +164,8 @@ class StagedTrainer(Trainer):
             for epoch in range(first_epoch, self.max_epochs):
                 row = {"epoch": epoch}
                 if epoch >= 0:
-                    row["train_loss"] = self._train_stage_epoch(
-                        train_loader, epoch
-                    )
-                row.update(self._validation_metrics(val_loader, epoch))
+                    row.update(self.train_metrics(train_loader, epoch))
+                row.update(self.val_metrics(val_loader, epoch))
                 self._log_epoch(log, row)
 
                 # Patience starts only after the first feasible checkpoint.
@@ -181,17 +179,17 @@ class StagedTrainer(Trainer):
             raise RuntimeError("No validation cutoff met the requested floor")
         return {"epoch": self.best_epoch, self.metric: self.best_f1}
 
-    def _train_stage_epoch(self, loader, epoch: int) -> float:
-        """Apply the freeze schedule and return the mean training loss."""
+    def train_metrics(self, loader, epoch: int) -> dict:
+        """Train one epoch under the freeze schedule and report mean loss."""
         if self.freeze_epochs:
             self.model.set_backbones_frozen(epoch < self.freeze_epochs)
         metrics = self.train_epoch(_batches(loader), collect_scores=False)
         if not metrics.n:
             raise ValueError("Training loader yielded no examples")
         self.scheduler.step()
-        return metrics.loss / metrics.n
+        return {"train_loss": metrics.loss / metrics.n}
 
-    def _validation_metrics(self, loader, epoch: int) -> dict:
+    def val_metrics(self, loader, epoch: int) -> dict:
         """Calibrate a cutoff and score it using validation data alone."""
         metrics = self.validate_epoch(_batches(loader))
         stats = metrics.compute(
