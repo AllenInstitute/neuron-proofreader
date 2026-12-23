@@ -13,6 +13,7 @@ from functools import cached_property
 import json
 import logging
 import os
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -280,46 +281,28 @@ class Trainer:
         print(summary)
 
     def check_model_performance(self, stats, epoch):
-        """
-        Checks whether the current model's performance (based on F1 score)
-        surpasses the previous best, and saves the model if it does.
-
-        Parameters
-        ----------
-        stats : Dict[str, float]
-            Dictionary of evaluation metrics from the current epoch.
-            Must contain the key "f1" representing the F1 score.
-        epoch : int
-            Current training epoch.
-
-        Returns
-        -------
-        bool
-            True if the model achieved a new best F1 score and was saved.
-            False otherwise.
-        """
-        constrained = (
-            self.enforced_recall is not None
-            or self.enforced_precision is not None
-        )
-        if constrained and "threshold" not in stats:
-            logging.warning(
-                "Epoch %d: no feasible validation cutoff; skipping checkpoint",
-                epoch,
-            )
-            return False
-        if self.enforced_recall is not None:
-            f1 = stats["f1_at_recall"]
-        elif self.enforced_precision is not None:
-            f1 = stats["f1_at_precision"]
-        else:
-            f1 = stats["f1"]
-        if f1 > self.best_f1:
+        """Save the model and its cutoff if validation F1 improves."""
+        f1 = self._checkpoint_f1(stats, epoch)
+        if f1 is not None and f1 > self.best_f1:
             self.best_f1 = f1
             self.val_threshold = stats.get("threshold")
             self.save_model(epoch)
             return True
         return False
+
+    def _checkpoint_f1(self, stats, epoch) -> Optional[float]:
+        """Return the selected F1, or None if no cutoff meets the floor."""
+        if self.enforced_recall is None and self.enforced_precision is None:
+            return stats["f1"]
+        if "threshold" not in stats:
+            logging.warning(
+                "Epoch %d: no feasible validation cutoff; skipping checkpoint",
+                epoch,
+            )
+            return None
+        if self.enforced_recall is not None:
+            return stats["f1_at_recall"]
+        return stats["f1_at_precision"]
 
     def load_pretrained_weights(self, model_path):
         """
