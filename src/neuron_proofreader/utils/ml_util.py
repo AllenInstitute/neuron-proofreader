@@ -9,6 +9,8 @@ models.
 
 """
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -104,13 +106,17 @@ class BinaryMetricAccumulator:
         self.tp += tp
         self.fp += fp
         self.fn += fn
-        self.loss += loss.item() * y.numel()
-        self.n += y.numel()
+        self.update_loss(loss, y.numel())
 
         # Keep scores on the CPU for threshold calibration.
         if scores is not None:
-            self.all_scores.append(scores.float().cpu().flatten())
+            self.all_scores.append(scores.detach().float().cpu().flatten())
             self.all_labels.append(y.cpu().flatten())
+
+    def update_loss(self, loss, count):
+        """Record a batch mean without transferring training predictions."""
+        self.loss += loss.item() * count
+        self.n += count
 
     def _pr_curve(self):
         """Compute the PR curve only when both classes were observed."""
@@ -186,7 +192,8 @@ class TensorDict(dict):
             }
         )
 
-    def move(self, v, device, non_blocking=False):
+    @classmethod
+    def move(cls, v, device, non_blocking=False):
         """Move tensors and graphs, leaving TreeSample lists on the CPU."""
         if torch.is_tensor(v):
             if v.dtype == torch.float64:
@@ -200,12 +207,12 @@ class TensorDict(dict):
             return v
         if isinstance(v, dict):
             return {
-                kk: self.move(vv, device, non_blocking=non_blocking)
+                kk: cls.move(vv, device, non_blocking=non_blocking)
                 for kk, vv in v.items()
             }
         if isinstance(v, tuple):
             return tuple(
-                self.move(vv, device, non_blocking=non_blocking) for vv in v
+                cls.move(vv, device, non_blocking=non_blocking) for vv in v
             )
         return v
 
@@ -226,8 +233,10 @@ def _pin_value(v):
 
 
 # --- Inference Optimization Helpers ---
-def inference_autocast():
-    """Returns CUDA autocast (bfloat16 when supported, else float16)."""
+def inference_autocast(device="cuda"):
+    """Use bfloat16 or float16 on CUDA, and full precision on the CPU."""
+    if torch.device(device).type != "cuda":
+        return nullcontext()
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     return torch.amp.autocast("cuda", dtype=dtype)
 
