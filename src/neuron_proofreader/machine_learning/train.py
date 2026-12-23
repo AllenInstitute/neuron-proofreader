@@ -70,7 +70,6 @@ class Trainer:
         exp_name=None,
         lr=1e-4,
         max_epochs=200,
-        pos_weight=None,
         use_amp=True,
     ):
         """
@@ -95,10 +94,6 @@ class Trainer:
             Learning rate. Default is 1e-4.
         max_epochs : int, optional
             Maximum number of training epochs. Default is 200.
-        pos_weight : float or None, optional
-            Weight applied to the positive class in BCEWithLogitsLoss. Values
-            greater than 1 increase recall at the cost of precision. Default
-            is None (no reweighting).
         use_amp : bool, optional
             If True, enables automatic mixed precision (float16) training.
             Default is True.
@@ -117,9 +112,7 @@ class Trainer:
         # Configure the model, loss and optimizer on the training device.
         self.device = device
         self.model = model.to(device)
-        if pos_weight is not None:
-            pos_weight = torch.tensor([pos_weight], device=device)
-        self.criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+        self.criterion = nn.BCEWithLogitsLoss()
         self.optimizer, self.scheduler = self.configure_optimizers(lr)
         self.use_amp = use_amp and torch.device(device).type == "cuda"
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
@@ -379,7 +372,6 @@ class DistributedTrainer(Trainer):
         device="cuda",
         lr=1e-3,
         max_epochs=200,
-        pos_weight=None,
     ):
         """
         Instantiates a DistributedTrainer object.
@@ -396,9 +388,6 @@ class DistributedTrainer(Trainer):
             Learning rate. Default is 1e-3.
         max_epochs : int, optional
             Maximum number of training epochs. Default is 200.
-        pos_weight : float or None, optional
-            Weight applied to the positive class in BCEWithLogitsLoss. Default
-            is None (no reweighting).
         """
         # Call parent class
         super().__init__(
@@ -408,7 +397,6 @@ class DistributedTrainer(Trainer):
             device=device,
             lr=lr,
             max_epochs=max_epochs,
-            pos_weight=pos_weight,
         )
 
         # Check that multiple GPUs are available
