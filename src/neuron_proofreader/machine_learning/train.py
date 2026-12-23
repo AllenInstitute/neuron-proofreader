@@ -11,7 +11,9 @@ Shared optimization, training and validation for proofreading classifiers.
 from datetime import datetime
 from functools import cached_property
 import json
+import logging
 import os
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -84,12 +86,11 @@ class Trainer:
         output_dir : str
             Directory that tensorboard and model checkpoints are written to.
         enforced_recall : float or None, optional
-            If set, checkpointing optimizes precision_at_recall subject to
-            recall >= this value. If None, checkpointing optimizes F1.
-            Default is None.
+            Maximize validation precision at this recall floor. Set only
+            one floor; with neither, use F1 at the default cutoff.
         enforced_precision : float or None, optional
-            If set, checkpointing optimizes recall subject to precision >= this
-            value. Default is None.
+            Maximize validation recall at this precision floor. Skip
+            checkpointing when no score threshold meets it.
         lr : float, optional
             Learning rate. Default is 1e-4.
         max_epochs : int, optional
@@ -98,6 +99,18 @@ class Trainer:
             If True, enables automatic mixed precision (float16) training.
             Default is True.
         """
+        # One constraint defines one validation threshold per checkpoint.
+        if enforced_recall is not None and enforced_precision is not None:
+            raise ValueError(
+                "Specify either enforced_recall or enforced_precision"
+            )
+        for floor in (enforced_recall, enforced_precision):
+            if floor is not None and not 0 < floor <= 1:
+                raise ValueError(
+                    "Recall and precision floors must be in (0, 1]"
+                )
+        self.val_threshold = None
+
         # Set up the run directory and checkpoint criteria.
         if exp_name is None:
             exp_name = "session-" + datetime.today().strftime("%Y%m%d_%H%M")
@@ -268,32 +281,28 @@ class Trainer:
         print(summary)
 
     def check_model_performance(self, stats, epoch):
-        """
-        Checks whether the current model's performance (based on F1 score)
-        surpasses the previous best, and saves the model if it does.
-
-        Parameters
-        ----------
-        stats : Dict[str, float]
-            Dictionary of evaluation metrics from the current epoch.
-            Must contain the key "f1" representing the F1 score.
-        epoch : int
-            Current training epoch.
-
-        Returns
-        -------
-        bool
-            True if the model achieved a new best F1 score and was saved.
-            False otherwise.
-        """
-        f1 = stats.get("f1_at_recall")
-        if f1 is None:
-            f1 = stats.get("f1_at_precision", stats["f1"])
-        if f1 > self.best_f1:
+        """Save the model and its cutoff if validation F1 improves."""
+        f1 = self._checkpoint_f1(stats, epoch)
+        if f1 is not None and f1 > self.best_f1:
             self.best_f1 = f1
+            self.val_threshold = stats.get("threshold")
             self.save_model(epoch)
             return True
         return False
+
+    def _checkpoint_f1(self, stats, epoch) -> Optional[float]:
+        """Return the selected F1, or None if no cutoff meets the floor."""
+        if self.enforced_recall is None and self.enforced_precision is None:
+            return stats["f1"]
+        if "threshold" not in stats:
+            logging.warning(
+                "Epoch %d: no feasible validation cutoff; skipping checkpoint",
+                epoch,
+            )
+            return None
+        if self.enforced_recall is not None:
+            return stats["f1_at_recall"]
+        return stats["f1_at_precision"]
 
     def load_pretrained_weights(self, model_path):
         """
@@ -314,6 +323,7 @@ class Trainer:
         """
         config = {
             "enforced_recall": self.enforced_recall,
+            "enforced_precision": self.enforced_precision,
             "max_epochs": self.max_epochs,
             "model_name": self.model_name,
         }
@@ -334,13 +344,17 @@ class Trainer:
         metric_val = self.best_f1
         filename = f"{self.model_name}-{date}-{epoch}-{metric_val:.4f}.pth"
         path = os.path.join(self.log_dir, filename)
-        torch.save(
-            {
-                "config": self.model.config,
-                "state_dict": self.model.state_dict(),
-            },
-            path,
-        )
+        state = {
+            "config": self.model.config,
+            "state_dict": self.model.state_dict(),
+        }
+        if self.val_threshold is not None:
+            state["val_threshold"] = self.val_threshold
+            if self.enforced_precision is not None:
+                state["enforced_precision"] = self.enforced_precision
+            else:
+                state["enforced_recall"] = self.enforced_recall
+        torch.save(state, path)
 
     def update_tensorboard(self, stats, epoch, prefix):
         """

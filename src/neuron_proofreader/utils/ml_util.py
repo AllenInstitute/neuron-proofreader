@@ -77,13 +77,13 @@ def _best_index(objective, constraint, minimum):
     return valid[objective[valid].argmax()]
 
 
-def _constrained_f1(objective, constraint, minimum):
-    """Return F1 at the best feasible point, or zero if none qualifies."""
-    i = _best_index(objective, constraint, minimum)
+def _operating_point(objective, constraint, thresholds, minimum):
+    """Return F1 and its cutoff, excluding the PR point with no threshold."""
+    i = _best_index(objective[:-1], constraint[:-1], minimum)
     if i is None:
-        return 0.0
+        return 0.0, None
     a, b = objective[i], constraint[i]
-    return float(2 * a * b / (a + b + 1e-8))
+    return float(2 * a * b / (a + b + 1e-8)), float(thresholds[i])
 
 
 class BinaryMetricAccumulator:
@@ -130,7 +130,7 @@ class BinaryMetricAccumulator:
         )
 
     def compute(self, min_recall=None, min_precision=None):
-        """Summarize the epoch, optionally reporting constrained F1 scores."""
+        """Report constrained F1 and, for one feasible floor, its cutoff."""
         # Metrics at the predictions' original threshold.
         stats = _classification_metrics(self.tp, self.fp, self.fn)
         tn = self.n - self.tp - self.fp - self.fn
@@ -144,15 +144,21 @@ class BinaryMetricAccumulator:
         curve = self._pr_curve()
         if curve is None:
             return stats
-        precision, recall, _ = curve
+        precision, recall, thresholds = curve
+        threshold = None
         if min_recall is not None:
-            stats["f1_at_recall"] = _constrained_f1(
-                precision, recall, min_recall
+            stats["f1_at_recall"], threshold = _operating_point(
+                precision, recall, thresholds, min_recall
             )
         if min_precision is not None:
-            stats["f1_at_precision"] = _constrained_f1(
-                recall, precision, min_precision
+            stats["f1_at_precision"], threshold = _operating_point(
+                recall, precision, thresholds, min_precision
             )
+        # Two independent constraints describe two different cutoffs.
+        if threshold is not None and (
+            min_recall is None or min_precision is None
+        ):
+            stats["threshold"] = threshold
         return stats
 
     def threshold_at_recall(self, min_recall):
