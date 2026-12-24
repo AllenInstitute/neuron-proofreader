@@ -72,11 +72,7 @@ def detector_from_ckpt(ckpt: Mapping, *, vision_factory=None):
         model = ResNet3D18.from_config(cfg)
         model.load_state_dict(ckpt["state_dict"])
     else:
-        # Older split checkpoints only tagged the graph head settings.
-        split = kind == SplitModel.model_type or (
-            kind is None and "gnn_hidden_dim" in cfg
-        )
-        cls = SplitModel if split else MergeModel
+        cls = SplitModel if kind == SplitModel.model_type else MergeModel
         model = cls.from_ckpt(ckpt, vision_factory=vision_factory)
     return model
 

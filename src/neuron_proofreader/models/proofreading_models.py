@@ -47,13 +47,10 @@ class ProofreadingModel(BaseModel):
 
         self.encoder = encoder
         self._backbones_frozen = False
-        if isinstance(encoder, MultimodalEncoder):
-            self.config = dict(encoder.config)
-        else:
-            self.config = {
-                "model_type": self.model_type,
-                "encoder": encoder.config,
-            }
+        self.config = {
+            "model_type": self.model_type,
+            "encoder": encoder.config,
+        }
 
     # --- Fine-tuning ---
     def _backbone_modules(self):
@@ -104,14 +101,15 @@ class ProofreadingModel(BaseModel):
                 cfg.pop("encoder"), vision_factory=vision_factory
             )
             model = cls(encoder=encoder, **cfg)
-        elif kind is None and "patch_shape" in cfg:
-            # Older concatenation models stored encoder settings inline.
-            head = {
-                k: cfg.pop(k)
-                for k in ("gnn_hidden_dim", "gnn_n_layers", "split_heads")
-                if k in cfg
-            }
-            model = cls(encoder=MultimodalEncoder(**cfg), **head)
+        elif (
+            cls is MergeModel
+            and kind is None
+            and any(key.startswith("head.net.") for key in weights)
+        ):
+            # Only older merge classifiers used an untagged feed-forward head.
+            model = cls(encoder=MultimodalEncoder(**cfg))
+        elif kind is None:
+            raise ValueError("Unsupported checkpoint without a model_type")
         else:
             raise ValueError(f"Expected {cls.model_type}, got {kind!r}")
         model.load_state_dict(weights)
@@ -164,6 +162,7 @@ class MergeModel(ProofreadingModel):
         super().__init__(patch_shape, encoder, **encoder_kwargs)
         encoder = self.encoder
         if isinstance(encoder, MultimodalEncoder):
+            self.config = dict(encoder.config)
             self.drop = nn.Dropout(encoder.config["dropout"])
             self.head = FeedForwardNet(encoder.embed_dim, 1, 3)
         else:
@@ -221,13 +220,8 @@ class SplitModel(ProofreadingModel):
             gnn_n_layers=gnn_n_layers,
             split_heads=split_heads,
         )
-        dim = (
-            self.encoder.embed_dim
-            if isinstance(self.encoder, MultimodalEncoder)
-            else self.encoder.feature_dim
-        )
         self.head = SplitHead(
-            dim + 1,
+            self.encoder.feature_dim + 1,
             hidden_dim=gnn_hidden_dim,
             heads=split_heads,
             n_layers=gnn_n_layers,
@@ -236,9 +230,7 @@ class SplitModel(ProofreadingModel):
     def forward(self, x):
         """Return one connection logit per proposal in the graph batch."""
         trees = x["tree_samples"]
-        features = self.encoder(x["img"], trees)
-        if isinstance(features, MultimodalFeatures):
-            features = features.fused
+        features = self.encoder(x["img"], trees).fused
         length = proposal_length_feature(
             trees, features.device, features.dtype
         )
