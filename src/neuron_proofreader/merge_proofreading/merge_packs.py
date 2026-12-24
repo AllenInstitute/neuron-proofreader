@@ -1,4 +1,4 @@
-"""Memory-mapped images and masks paired with Arborist graphs."""
+"""Memory-mapped images and masks paired with Arborist trees."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def write_patch_pack(
     patches: Iterable[tuple[Sequence[int], np.ndarray, np.ndarray]],
     metadata: dict | None = None,
 ) -> list[list[int]]:
-    """Stream paired patches to disk and return their graph centers."""
+    """Stream (voxel, img, mask) rows to disk and return their tree centers."""
     root.mkdir(parents=True, exist_ok=True)
     rows = []
     with TemporaryDirectory(dir=root) as tmp:
@@ -72,18 +72,18 @@ def write_patch_pack(
     return [row["voxel_zyx"] for row in rows]
 
 
-def graph_pack_path(patch_root: Path, pack_name: str, depth: int) -> Path:
-    """Keep the existing on-disk name so staged data stays reusable."""
+def tree_pack_path(patch_root: Path, pack_name: str, depth: int) -> Path:
+    """Returns ``<patch_root>/<pack_name>_trees_d<depth>.pt``."""
     return patch_root / f"{pack_name}_trees_d{depth}.pt"
 
 
-def save_graph_pack(
-    path: Path, graphs: Sequence[TreeSample], voxels: Sequence
+def save_tree_pack(
+    path: Path, trees: Sequence[TreeSample], voxels: Sequence
 ) -> None:
-    """Store graphs as a tensor-only dictionary for safe loading."""
-    curves = [curve for graph in graphs for curve in graph.curves]
+    """Store trees as a tensor-only dictionary for safe loading."""
+    curves = [curve for tree in trees for curve in tree.curves]
     points = np.concatenate(curves) if curves else np.empty((0, 3))
-    parents = np.concatenate([g.parents[1:] for g in graphs]) if graphs else []
+    parents = np.concatenate([t.parents[1:] for t in trees]) if trees else []
     payload = {
         "voxel_zyx": torch.tensor(voxels, dtype=torch.int64),
         "curves_flat": torch.as_tensor(points, dtype=torch.float32),
@@ -91,7 +91,7 @@ def save_graph_pack(
             [len(c) for c in curves], dtype=torch.int32
         ),
         "tree_num_curves": torch.tensor(
-            [len(g.curves) for g in graphs], dtype=torch.int32
+            [len(t.curves) for t in trees], dtype=torch.int32
         ),
         "parents_flat": torch.as_tensor(parents, dtype=torch.int32),
     }
@@ -99,8 +99,8 @@ def save_graph_pack(
     torch.save(payload, path)
 
 
-def load_graph_pack(path: Path, sites: list[dict]) -> list[TreeSample]:
-    """Rebuild graphs in site order, checking alignment before training."""
+def load_tree_pack(path: Path, sites: list[dict]) -> list[TreeSample]:
+    """Rebuild trees in site order, checking alignment before training."""
     data = torch.load(path, map_location="cpu", weights_only=True)
     counts = data["tree_num_curves"].tolist()
     lengths = data["curve_lens"].numpy()
@@ -109,25 +109,25 @@ def load_graph_pack(path: Path, sites: list[dict]) -> list[TreeSample]:
 
     # Validate row correspondence and variable-length boundaries.
     if len(counts) != len(sites):
-        raise ValueError(f"{path}: graph and patch counts differ")
+        raise ValueError(f"{path}: tree and patch counts differ")
     if "voxel_zyx" in data and data["voxel_zyx"].tolist() != [
         s["voxel_zyx"] for s in sites
     ]:
-        raise ValueError(f"{path}: graph and patch coordinates differ")
+        raise ValueError(f"{path}: tree and patch coordinates differ")
     if not (
         sum(counts) == len(lengths) == len(parents)
     ) or lengths.sum() != len(points):
         raise ValueError(f"{path}: corrupt curve or topology offsets")
 
-    # Split into views of the original points, then group curves by graph.
+    # Split into views of the original points, then group curves by tree.
     curves = np.split(points, np.cumsum(lengths)[:-1]) if len(lengths) else []
-    graphs, start = [], 0
+    trees, start = [], 0
     for count in counts:
         stop = start + count
         edges = [(p, i) for i, p in enumerate(parents[start:stop], 1)]
-        graphs.append(build_tree_sample(curves[start:stop], edges))
+        trees.append(build_tree_sample(curves[start:stop], edges))
         start = stop
-    return graphs
+    return trees
 
 
 @dataclass
@@ -137,7 +137,7 @@ class MergePack:
     sites: list[dict]
     patch_shape: tuple[int, int, int]
     patches: np.memmap | None
-    graphs: list[TreeSample] | None
+    trees: list[TreeSample] | None
 
     @classmethod
     def open(
@@ -168,15 +168,15 @@ class MergePack:
             raise ValueError(f"{name}: invalid window or crop")
 
         # Graph-only runs never open or page in the image file.
-        patches = graphs = None
+        patches = trees = None
         if modality != "graph":
             patches = np.load(root / f"{name}.npy", mmap_mode="r")
             dtype = _patch_dtype(window)
             if patches.shape != (len(sites),) or patches.dtype != dtype:
                 raise ValueError(f"{name}: patch array does not match index")
         if modality != "image":
-            graphs = load_graph_pack(graph_pack_path(root, name, depth), sites)
-        return cls(sites, shape, patches, graphs)
+            trees = load_tree_pack(tree_pack_path(root, name, depth), sites)
+        return cls(sites, shape, patches, trees)
 
 
 def _check_split(index, split):
@@ -211,14 +211,14 @@ class PackedMergeLoader:
         if self.batch_size < 1 or not self.packs:
             raise ValueError("Provide packs and a positive batch size")
         layouts = {
-            (p.patch_shape, p.patches is None, p.graphs is None)
+            (p.patch_shape, p.patches is None, p.trees is None)
             for p in self.packs
         }
         if len(layouts) != 1:
             raise ValueError("All packs must share the crop and modalities")
 
     def _order(self, rng):
-        """Keep evaluation ordered and bucket graph training by length."""
+        """Keep evaluation ordered and bucket tree training by length."""
         if rng is None:
             return [(p, i) for p in self.packs for i in range(len(p.sites))]
         rows = [
@@ -229,9 +229,9 @@ class PackedMergeLoader:
         if self.packs[0].patches is not None:
             return [rows[i] for i in rng.permutation(len(rows))]
 
-        # Add jitter so graphs are not paired the same way every epoch.
+        # Add jitter so trees are not paired the same way every epoch.
         rows.sort(
-            key=lambda row: len(row[0].graphs[row[1]].curves)
+            key=lambda row: len(row[0].trees[row[1]].curves)
             + random.uniform(0, 4)
         )
 
@@ -268,7 +268,7 @@ class PackedMergeLoader:
 
 
 def _inputs(rows, patch, augment, rng, pool):
-    """Use worker-local image seeds and the process RNG for graphs."""
+    """Use worker-local image seeds and the process RNG for trees."""
     pack = rows[0][0]
     if pack.patches is not None:
         seeds = (
@@ -284,13 +284,13 @@ def _inputs(rows, patch, augment, rng, pool):
             return patch(img, mask, worker_rng)
 
         img = torch.from_numpy(np.stack(list(pool.map(prepare, rows, seeds))))
-        if pack.graphs is None:
+        if pack.trees is None:
             return img
 
     # TreeSampleTransforms uses process RNGs, so apply it serially.
-    graphs = [p.graphs[i] for p, i in rows]
+    trees = [p.trees[i] for p, i in rows]
     if augment is not None:
-        graphs = [augment(graph) for graph in graphs]
+        trees = [augment(tree) for tree in trees]
     if pack.patches is None:
-        return graphs
-    return TensorDict(img=img, graph=graphs)
+        return trees
+    return TensorDict(img=img, tree_sample=trees)

@@ -48,18 +48,18 @@ def _morton_codes(voxels):
 
 def multimodal_collate(batch):
     """
-    Collate a batch of (node, img_patch, graph) tuples produced by
+    Collate a batch of (node, img_patch, tree_sample) tuples produced by
     SearchDataset.
 
     Returns
     -------
     tuple
-        (nodes_tensor, TensorDict with "img" and "graph" keys)
+        (nodes_tensor, TensorDict with "img" and "tree_sample" keys)
     """
     nodes = torch.tensor([b[0] for b in batch])
     imgs = torch.stack([b[1] for b in batch])
-    graphs = [b[2] for b in batch]
-    return nodes, TensorDict(img=imgs, graph=graphs)
+    tree_samples = [b[2] for b in batch]
+    return nodes, TensorDict({"img": imgs, "tree_sample": tree_samples})
 
 
 # --- Datasets ---
@@ -387,9 +387,9 @@ class SparseSearchDataset(SearchDataset):
     def extract_site(self, node, read):
         """Loads patch (and TreeSample if multimodal) for a single node."""
         if self.modality != "image":
-            node, img, graph = self.patch_loader(
+            node, img, tree = self.patch_loader(
                 node, read=read, subgraph_radius=self.subgraph_radius
             )
-            return [(node, torch.from_numpy(img).float(), graph)]
+            return [(node, torch.from_numpy(img).float(), tree)]
         node, img = self.patch_loader(node, read=read)
         return [(node, torch.from_numpy(img).float())]

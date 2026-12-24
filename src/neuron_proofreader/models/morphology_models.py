@@ -23,9 +23,9 @@ class ArboristClassifier(BaseModel):
             "arborist": self.encoder.config,
         }
 
-    def forward(self, graph):
-        """Return a logit for each graph."""
-        return self.head(self.encoder(graph))
+    def forward(self, trees):
+        """Return a logit for each tree."""
+        return self.head(self.encoder(trees))
 
     @classmethod
     def load(cls, path, map_location="cpu"):

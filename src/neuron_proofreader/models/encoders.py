@@ -174,13 +174,13 @@ class MultimodalEncoder(nn.Module):
         )
         self.embed_dim = self.vision.embed_dim + self.arborist.embed_dim
 
-    def forward(self, img, graph):
+    def forward(self, img, tree_samples):
         """
         Parameters
         ----------
         img : torch.Tensor
             Shape (B, C, D, H, W).
-        graph : List[TreeSample]
+        tree_samples : List[TreeSample]
             Rooted subgraphs, one per site.
 
         Returns
@@ -189,5 +189,5 @@ class MultimodalEncoder(nn.Module):
             Shape (B, embed_dim), on the image's device.
         """
         z_img = self.vision(img)
-        z_graph = self.arborist(graph).to(z_img.device)
-        return torch.cat([z_img, z_graph], dim=1)
+        z_tree = self.arborist(tree_samples).to(z_img.device)
+        return torch.cat([z_img, z_tree], dim=1)

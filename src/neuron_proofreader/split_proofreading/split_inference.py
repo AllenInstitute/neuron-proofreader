@@ -159,7 +159,6 @@ class LearnedSplitProofreader:
             Proposals with model predictions less than this value are removed.
             Default is 0.3.
         """
-
         def run_stage(preds, radius, max_angle=None):
             old_to_new = self.generate_proposals(
                 proposals_config, radius, max_angle=max_angle
@@ -232,7 +231,7 @@ class LearnedSplitProofreader:
         """
         # Scores are kept across rounds; a proposal is only re-scored once an
         # accepted merge lands within reach of its features (image patch or
-        # rooted graph), since nothing else changes them.
+        # tree subgraph), since nothing else changes them.
         cnt = 0
         stale = set(self.dataset.list_proposals()) - preds.keys()
         reach = self.feature_reach()
@@ -249,20 +248,15 @@ class LearnedSplitProofreader:
                 # Score proposals whose features changed since last scored
                 cnt += 1
                 self.log(
-                    f"\n--- Threshold={new_threshold} "
-                    f"w/ only_leaf2leaf={only_leaf2leaf} ---"
+                    f"\n--- Threshold={new_threshold} w/ only_leaf2leaf={only_leaf2leaf} ---"
                 )
                 preds.update(self.predict_proposals(stale))
                 self.log(
-                    f"# Proposals Scored: {len(stale)} "
-                    f"of {self.dataset.n_proposals()}"
+                    f"# Proposals Scored: {len(stale)} of {self.dataset.n_proposals()}"
                 )
                 self.save_model_predictions(
                     preds,
-                    suffix=(
-                        f"{suffix}{name}_round={cnt}"
-                        f"_threshold={new_threshold}"
-                    ),
+                    suffix=f"{suffix}{name}_round={cnt}_threshold={new_threshold}",
                 )
 
                 # Merge accepted proposals
@@ -431,15 +425,15 @@ class LearnedSplitProofreader:
     def feature_reach(self):
         """
         Returns the distance (in microns) from a proposal endpoint beyond
-        which a graph change cannot alter the proposal's features. The rooted
-        graph extends "max_depth" from the proposal midpoint and the image
+        which a graph change cannot alter the proposal's features. The tree
+        subgraph extends "max_depth" from the proposal midpoint and the image
         patch is sized to the proposal length plus padding, so both are
         bounded by the longest proposal plus the larger of the two.
         """
         dataset = self.dataset
         padding = dataset.patch_extractor.patch_loader.padding
         padding *= np.max(dataset.anisotropy)
-        depth = getattr(dataset, "graph_extractor", None)
+        depth = getattr(dataset, "tree_extractor", None)
         depth = depth.max_depth if depth else 0
         max_length = max(
             map(dataset.proposal_length, dataset.list_proposals()), default=0
@@ -559,11 +553,7 @@ class LearnedSplitProofreader:
                 self.dataset.node_component_id[i]
                 == self.dataset.node_component_id[j]
             )
-            if (
-                same_component
-                or self.dataset.degree(i) > 2
-                or self.dataset.degree(j) > 2
-            ):
+            if same_component or self.dataset.degree(i) > 2 or self.dataset.degree(j) > 2:
                 self.dataset.remove_proposal(proposal)
                 cnt += 1
 

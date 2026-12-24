@@ -1,4 +1,4 @@
-"""Task-independent image and graph features for proofreading."""
+"""Task-independent image and skeleton features for proofreading."""
 
 from __future__ import annotations
 
@@ -19,12 +19,12 @@ class MultimodalFeatures(NamedTuple):
     """Unimodal embeddings and their interaction from one encoder pass."""
 
     img: torch.Tensor
-    graph: torch.Tensor
+    tree: torch.Tensor
     fused: torch.Tensor
 
 
 class MultimodalArborist(BaseModel):
-    """Encode images and rooted graphs without a task-specific head."""
+    """Encode image patches and rooted trees without a task-specific head."""
 
     DEFAULT_ARBORIST_KWARGS = {
         "curve_latent_dim": 64,
@@ -66,7 +66,7 @@ class MultimodalArborist(BaseModel):
             nn.Dropout(dropout),
         )
         self.img_norm = nn.LayerNorm(embed_dim)
-        self.graph_norm = nn.LayerNorm(embed_dim)
+        self.tree_norm = nn.LayerNorm(embed_dim)
         self.drop = nn.Dropout(dropout)
         self.modality_dropout = float(modality_dropout)
 
@@ -96,39 +96,37 @@ class MultimodalArborist(BaseModel):
         vision = VisionEncoder(
             patch_shape, img_embed_dim, dropout, **vision_kwargs
         )
-        graph_config = {
+        tree = {
             **cls.DEFAULT_ARBORIST_KWARGS,
             "curve_latent_dim": arborist_latent_dim,
             **(arborist_kwargs or {}),
         }
-        return cls(
-            vision, dropout, modality_dropout, arborist_kwargs=graph_config
-        )
+        return cls(vision, dropout, modality_dropout, arborist_kwargs=tree)
 
     def forward(
-        self, img: torch.Tensor, graph: Sequence[TreeSample]
+        self, img: torch.Tensor, tree_samples: Sequence[TreeSample]
     ) -> MultimodalFeatures:
         """Encode both inputs once; only the image path uses AMP."""
         if not torch.is_autocast_enabled() and img.dtype == torch.float16:
             img = img.float()
         h_img = self.vision(img).float()
         with torch.amp.autocast("cuda", enabled=False):
-            h_graph = self.arborist(graph).float()
+            h_tree = self.arborist(tree_samples).float()
             z_img = self.img_norm(self.vision_proj(h_img))
-            z_graph = self.graph_norm(h_graph)
-            z_img, z_graph = self._apply_modality_dropout(z_img, z_graph)
-            fused = torch.cat([z_img, z_graph, z_img * z_graph], dim=1)
-            return MultimodalFeatures(h_img, h_graph, self.drop(fused))
+            z_tree = self.tree_norm(h_tree)
+            z_img, z_tree = self._apply_modality_dropout(z_img, z_tree)
+            fused = torch.cat([z_img, z_tree, z_img * z_tree], dim=1)
+            return MultimodalFeatures(h_img, h_tree, self.drop(fused))
 
-    def _apply_modality_dropout(self, z_img, z_graph):
+    def _apply_modality_dropout(self, z_img, z_tree):
         """Drop at most one modality per example during training."""
         if not self.training or self.modality_dropout <= 0.0:
-            return z_img, z_graph
+            return z_img, z_tree
         draw = torch.rand((z_img.shape[0], 1), device=z_img.device)
         half = 0.5 * self.modality_dropout
         keep_img = draw >= half
-        keep_graph = (draw < half) | (draw >= self.modality_dropout)
-        return z_img * keep_img, z_graph * keep_graph
+        keep_tree = (draw < half) | (draw >= self.modality_dropout)
+        return z_img * keep_img, z_tree * keep_tree
 
     # --- Checkpoints ---
     @staticmethod
@@ -173,21 +171,7 @@ class MultimodalArborist(BaseModel):
 
 def unpack_checkpoint(state):
     """Read current checkpoints and separate older flat benchmark weights."""
-    cfg = dict(state["config"])
-    weights = dict(state["state_dict"])
-
-    # Map only the renamed layers, never keys inside a custom backbone.
-    for old, new in (
-        ("tree_norm", "graph_norm"),
-        ("encoder.tree_norm", "encoder.graph_norm"),
-        ("tree_head", "graph_head"),
-        ("head.tree_head", "head.graph_head"),
-    ):
-        for param in ("weight", "bias"):
-            key = f"{old}.{param}"
-            if key in weights:
-                weights[f"{new}.{param}"] = weights.pop(key)
-
+    cfg, weights = dict(state["config"]), state["state_dict"]
     if "fusion_weights" not in weights:
         return cfg, weights
 
@@ -205,7 +189,7 @@ def unpack_checkpoint(state):
         cfg.pop("detector_type", None)
 
     # Put each weight under the module that now owns it.
-    readouts = ("img_head.", "graph_head.", "fusion_head.", "fusion_weights")
+    readouts = ("img_head.", "tree_head.", "fusion_head.", "fusion_weights")
     config = {"model_type": "multimodal_arborist_merge", "encoder": cfg}
     return config, {
         ("head." if k.startswith(readouts) else "encoder.") + k: v

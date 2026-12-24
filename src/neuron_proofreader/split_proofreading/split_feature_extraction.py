@@ -157,7 +157,7 @@ class ProposalPatchExtractor:
         return geometry_util.make_digital_lines(p1s, p2s)
 
 
-# --- Graph samples ---
+# --- Tree samples ---
 def bridge_points(start, end, spacing):
     """
     Samples points along the straight segment from start to end so that
@@ -346,7 +346,7 @@ def proposal_rooted_subgraph(
     return subgraph, (node_mapping[i], node_mapping[j])
 
 
-class ProposalGraphFeatureExtractor:
+class ProposalTreeFeatureExtractor:
     """
     Converts a proposal into an Arborist TreeSample. One instance can be
     reused across all subgraphs.
@@ -449,7 +449,7 @@ class HeteroGraphData(HeteroData):
     features and only relay messages.
     """
 
-    def __init__(self, subgraph, patches, graphs):
+    def __init__(self, subgraph, patches, tree_samples):
         """
         Parameters
         ----------
@@ -457,7 +457,7 @@ class HeteroGraphData(HeteroData):
             Batch of proposals.
         patches : Dict[Frozenset[int], numpy.ndarray]
             Image patch per proposal.
-        graphs : Dict[Frozenset[int], TreeSample]
+        tree_samples : Dict[Frozenset[int], TreeSample]
             TreeSample per proposal.
         """
         super().__init__()
@@ -469,7 +469,7 @@ class HeteroGraphData(HeteroData):
         self.x_img = torch.from_numpy(
             np.stack([patches[p] for p in proposals])
         )
-        self.graphs = [graphs[p] for p in proposals]
+        self.tree_samples = [tree_samples[p] for p in proposals]
         self["proposal"].y = torch.tensor(
             [[p in subgraph.gt_accepts] for p in proposals],
             dtype=torch.float32,
@@ -498,7 +498,7 @@ class HeteroGraphData(HeteroData):
         return TensorDict(
             {
                 "img": self.x_img,
-                "graph": self.graphs,
+                "tree_samples": self.tree_samples,
                 "edge_index_dict": self.edge_index_dict,
                 "n_branches": self.n_branches,
             }

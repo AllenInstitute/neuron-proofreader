@@ -20,7 +20,7 @@ from neuron_proofreader.machine_learning.subgraph_sampler import (
 from neuron_proofreader.split_proofreading.split_feature_extraction import (
     HeteroGraphData,
     ProposalPatchExtractor,
-    ProposalGraphFeatureExtractor,
+    ProposalTreeFeatureExtractor,
 )
 
 
@@ -37,7 +37,7 @@ class ArboristSplitDataset(IterableDataset):
         img_config,
         batch_size=32,
         prefetch=2,
-        **graph_kwargs,
+        **tree_kwargs,
     ):
         """
         Parameters
@@ -52,16 +52,14 @@ class ArboristSplitDataset(IterableDataset):
             Number of batches to extract features for ahead of the caller.
             Note: each queued batch holds its image patches in memory, which
             is roughly 7MB per proposal. Default is 2.
-        **graph_kwargs
-            Forwarded to ProposalGraphFeatureExtractor.
+        **tree_kwargs
+            Forwarded to ProposalTreeFeatureExtractor.
         """
         self.batch_size = batch_size
         self.graph = fragments_graph
         self.prefetch = prefetch
-        self.patch_extractor = ProposalPatchExtractor(
-            fragments_graph, img_config
-        )
-        self.graph_extractor = ProposalGraphFeatureExtractor(**graph_kwargs)
+        self.patch_extractor = ProposalPatchExtractor(fragments_graph, img_config)
+        self.tree_extractor = ProposalTreeFeatureExtractor(**tree_kwargs)
         self._proposal_subset = None
 
     def __getattr__(self, name):
@@ -112,8 +110,8 @@ class ArboristSplitDataset(IterableDataset):
             while subgraph is not None:
                 next_subgraph = next(sampler, None)
                 next_reads = self.issue_reads(next_subgraph)
-                patches, graphs = self._extract_batch(reads, executor)
-                yield HeteroGraphData(subgraph, patches, graphs)
+                patches, trees = self._extract_batch(reads, executor)
+                yield HeteroGraphData(subgraph, patches, trees)
                 subgraph, reads = next_subgraph, next_reads
 
     def _extract_batch(self, reads, executor):
@@ -122,17 +120,17 @@ class ArboristSplitDataset(IterableDataset):
             executor.submit(self._extract_proposal, p, read): p
             for p, read in reads.items()
         }
-        patches, graphs = {}, {}
+        patches, trees = {}, {}
         for fut in as_completed(pending):
             p = pending[fut]
-            patches[p], graphs[p] = fut.result()
-        return patches, graphs
+            patches[p], trees[p] = fut.result()
+        return patches, trees
 
     def _extract_proposal(self, proposal, read):
         """Extracts a proposal's TreeSample while its image read completes."""
-        graph_sample = self.graph_extractor(self.graph, proposal)
+        tree = self.tree_extractor(self.graph, proposal)
         patch = self.patch_extractor.extract(proposal, read)
-        return patch, graph_sample
+        return patch, tree
 
     def issue_reads(self, subgraph):
         if subgraph is None:
