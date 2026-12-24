@@ -14,6 +14,7 @@ from queue import Queue
 from threading import Thread
 from torch.utils.data import IterableDataset
 
+from neuron_proofreader.configs import DEFAULT_SUBGRAPH_RADIUS
 from neuron_proofreader.machine_learning.subgraph_sampler import (
     SubgraphSampler,
 )
@@ -37,6 +38,7 @@ class ArboristSplitDataset(IterableDataset):
         img_config,
         batch_size=32,
         prefetch=2,
+        subgraph_radius=DEFAULT_SUBGRAPH_RADIUS,
         **tree_kwargs,
     ):
         """
@@ -52,14 +54,20 @@ class ArboristSplitDataset(IterableDataset):
             Number of batches to extract features for ahead of the caller.
             Note: each queued batch holds its image patches in memory, which
             is roughly 7MB per proposal. Default is 2.
+        subgraph_radius : float, optional
+            Tree path-length cutoff in microns from the proposal midpoint.
         **tree_kwargs
-            Forwarded to ProposalTreeFeatureExtractor.
+            Other options forwarded to ProposalTreeFeatureExtractor.
         """
         self.batch_size = batch_size
         self.graph = fragments_graph
         self.prefetch = prefetch
-        self.patch_extractor = ProposalPatchExtractor(fragments_graph, img_config)
-        self.tree_extractor = ProposalTreeFeatureExtractor(**tree_kwargs)
+        self.patch_extractor = ProposalPatchExtractor(
+            fragments_graph, img_config
+        )
+        self.tree_extractor = ProposalTreeFeatureExtractor(
+            subgraph_radius=subgraph_radius, **tree_kwargs
+        )
         self._proposal_subset = None
 
     def __getattr__(self, name):

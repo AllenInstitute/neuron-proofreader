@@ -20,6 +20,8 @@ from neuron_proofreader.machine_learning.image_augmentation import (
 )
 from neuron_proofreader.utils import io_util
 
+DEFAULT_SUBGRAPH_RADIUS = 100  # Skeleton path length in microns.
+
 
 class Config(ABC):
 
@@ -182,6 +184,9 @@ class MergeInferenceConfig(Config):
         "sparse".
     threshold : float
         Confidence threshold above which a site is flagged as a merge.
+    subgraph_radius : float
+        Path length in microns from a merge site for the model's tree input.
+        Match the radius used during training.
     """
 
     batch_size: int = None
@@ -194,6 +199,7 @@ class MergeInferenceConfig(Config):
     prefetch: int = 64
     search_mode: str = "dense"
     threshold: float = 0.5
+    subgraph_radius: float = DEFAULT_SUBGRAPH_RADIUS
 
 
 @dataclass
@@ -220,6 +226,9 @@ class SplitInferenceConfig(Config):
         split model was trained with.
     removal_threshold : float
         Proposals with model predictions below this value are removed.
+    subgraph_radius : float
+        Path length in microns from the proposal midpoint for the tree input.
+        Match the radius used during training.
     """
 
     batch_size: int = None
@@ -231,6 +240,7 @@ class SplitInferenceConfig(Config):
     patch_shape: Tuple[int, int, int] = None
     percentiles: Tuple[float, float] = (1, 99.9)
     removal_threshold: float = 0.3
+    subgraph_radius: float = DEFAULT_SUBGRAPH_RADIUS
 
 
 @dataclass

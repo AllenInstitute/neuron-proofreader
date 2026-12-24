@@ -70,9 +70,11 @@ def write_patch_pack(
     return [row["voxel_zyx"] for row in rows]
 
 
-def tree_pack_path(patch_root: Path, pack_name: str, depth: int) -> Path:
-    """Returns ``<patch_root>/<pack_name>_trees_d<depth>.pt``."""
-    return patch_root / f"{pack_name}_trees_d{depth}.pt"
+def tree_pack_path(
+    patch_root: Path, pack_name: str, subgraph_radius: int
+) -> Path:
+    """Keep the on-disk ``_trees_d`` suffix for existing tree packs."""
+    return patch_root / f"{pack_name}_trees_d{subgraph_radius}.pt"
 
 
 def save_tree_pack(
@@ -145,7 +147,7 @@ class MergePack:
         root: Path,
         name: str,
         modality: str,
-        depth: int,
+        subgraph_radius: int,
         *,
         split: str | None = None,
     ) -> MergePack:
@@ -175,7 +177,8 @@ class MergePack:
             if patches.shape != (len(sites),) or patches.dtype != dtype:
                 raise ValueError(f"{name}: patch array does not match index")
         if modality != "image":
-            trees = load_tree_pack(tree_pack_path(root, name, depth), sites)
+            path = tree_pack_path(root, name, subgraph_radius)
+            trees = load_tree_pack(path, sites)
         return cls(sites, shape, patches, trees)
 
     @cached_property

@@ -20,6 +20,7 @@ import numpy as np
 import rustworkx as rx
 import torch
 
+from neuron_proofreader.configs import DEFAULT_SUBGRAPH_RADIUS
 from neuron_proofreader.machine_learning.image_dataloader import (
     DetectionBatchLoader,
     DetectionPatchLoader,
@@ -78,7 +79,7 @@ class SearchDataset(IterableDataset, ABC):
         min_search_size=0,
         prefetch=64,
         step_size=None,
-        subgraph_radius=100,
+        subgraph_radius=DEFAULT_SUBGRAPH_RADIUS,
     ):
         # Call parent class
         super().__init__()

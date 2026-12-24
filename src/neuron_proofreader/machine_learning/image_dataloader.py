@@ -332,9 +332,9 @@ class DetectionPatchLoader(PatchLoader):
 
         subgraph = None
         if subgraph_radius is not None:
-            depth = self.mask_depth(shape)
+            mask_radius = self.mask_depth(shape)
             subgraph = self.graph.rooted_subgraph(
-                node, max(depth, subgraph_radius)
+                node, max(mask_radius, subgraph_radius)
             )
         mask = self.create_mask(center, shape, node, subgraph=subgraph)
 
@@ -344,7 +344,7 @@ class DetectionPatchLoader(PatchLoader):
         patches = self.stack(img, mask)
         if subgraph_radius is None:
             return node, patches
-        if subgraph_radius < depth:
+        if subgraph_radius < mask_radius:
             subgraph = subgraph.rooted_subgraph(0, subgraph_radius)
         return node, patches, subgraph_to_tree_sample(subgraph, 0)
 
