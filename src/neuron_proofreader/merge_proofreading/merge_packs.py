@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cached_property
 import json
 from pathlib import Path
 import random
@@ -16,9 +17,6 @@ import numpy as np
 import torch
 
 from neuron_proofreader.machine_learning.patch_transforms import PatchTransform
-from neuron_proofreader.merge_proofreading.merge_sites import (
-    sample_packed_sites,
-)
 from neuron_proofreader.utils.ml_util import TensorDict
 
 
@@ -134,6 +132,8 @@ def load_tree_pack(path: Path, sites: list[dict]) -> list[TreeSample]:
 class MergePack:
     """One aligned site index, with only the requested modalities opened."""
 
+    max_sites_per_epoch = 1_000
+
     sites: list[dict]
     patch_shape: tuple[int, int, int]
     patches: np.memmap | None
@@ -178,6 +178,45 @@ class MergePack:
             trees = load_tree_pack(tree_pack_path(root, name, depth), sites)
         return cls(sites, shape, patches, trees)
 
+    @cached_property
+    def _site_pools(self) -> tuple[np.ndarray, ...]:
+        """Group training sites once; unlabeled inference skips this step."""
+        positives, annotated, generated = [], [], []
+        for i, site in enumerate(self.sites):
+            if site["label"] == 1:
+                positives.append(i)
+            elif site.get("is_annotated", True):
+                annotated.append(i)
+            else:
+                generated.append(i)
+        return tuple(
+            np.asarray(pool, dtype=np.intp)
+            for pool in (positives, annotated, generated)
+        )
+
+    def sample_idxs(self, rng: np.random.Generator) -> np.ndarray:
+        """Draw a capped set of sites from this brain for one epoch."""
+        positives, annotated, generated = self._site_pools
+
+        # Balance classes when possible and preserve their ratio at the cap.
+        n_pos = len(positives)
+        n_neg = min(n_pos, len(annotated) + len(generated))
+        if n_pos + n_neg > self.max_sites_per_epoch:
+            scale = self.max_sites_per_epoch / (n_pos + n_neg)
+            n_pos = max(1, int(n_pos * scale))
+            n_neg = self.max_sites_per_epoch - n_pos
+
+        # Target 70% annotated negatives, filling shortages from either pool.
+        n_ann = min(len(annotated), round(0.7 * n_neg))
+        n_gen = min(len(generated), n_neg - n_ann)
+        return np.concatenate(
+            (
+                rng.choice(positives, n_pos, replace=False),
+                rng.choice(annotated, n_neg - n_gen, replace=False),
+                rng.choice(generated, n_gen, replace=False),
+            )
+        )
+
 
 def _check_split(index, split):
     """Reject mislabeled packs and unlabeled benchmark rows before fitting."""
@@ -196,7 +235,7 @@ def _check_split(index, split):
 # --- Packed minibatches ---
 @dataclass
 class PackedMergeLoader:
-    """Yield the same (inputs, labels) as live merge loaders.
+    """Yield inputs and labels from aligned merge packs.
 
     A training seed enables balanced sampling and augmentation. Without it,
     every pass uses all sites in pack order, also for unlabeled inference.
@@ -222,9 +261,7 @@ class PackedMergeLoader:
         if rng is None:
             return [(p, i) for p in self.packs for i in range(len(p.sites))]
         rows = [
-            (pack, i)
-            for pack in self.packs
-            for i in sample_packed_sites(pack.sites, rng, max_examples=1000)
+            (pack, i) for pack in self.packs for i in pack.sample_idxs(rng)
         ]
         if self.packs[0].patches is not None:
             return [rows[i] for i in rng.permutation(len(rows))]

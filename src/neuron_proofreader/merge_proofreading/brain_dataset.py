@@ -1,372 +1,149 @@
-"""Load one brain's fragments, annotated sites and model inputs."""
+"""Load one brain's fragments and prepare fixed sites for merge staging."""
+
+from __future__ import annotations
 
 import os
 import random
 
-from arborist.data.augmentation import TreeSampleTransforms
 from arborist.utils.swc_loading import Reader
 import numpy as np
 import pandas as pd
-import rustworkx as rx
 from scipy.spatial import KDTree
 
+from neuron_proofreader.configs import GraphConfig
 from neuron_proofreader.fragments_graph import FragmentsGraph
-from neuron_proofreader.machine_learning.image_dataloader import (
-    DetectionPatchLoader,
-)
-from neuron_proofreader.merge_proofreading import merge_sites
-from neuron_proofreader.utils import util
-from neuron_proofreader.utils.graph_util import subgraph_to_tree_sample
 
 
 class BrainDataset:
-    """
-    All data and retrieval logic for a single whole-brain dataset.
+    """A fragment graph with merge and nonmerge sites snapped to its nodes."""
 
-    Parameters
-    ----------
-    brain_id : str
-        Unique identifier for this brain.
-    annotated_only : bool
-        If True, negatives come only from the annotated nonmerge sites and
-        no random nonmerge sites are ever sampled for this brain.
-    subgraph_depth : float
-        Radius (in microns) used when extracting rooted subgraphs.
-    """
-
-    giant_component_cable_length = 30000
-    random_branching_site_probability = 0.7
     max_snap_dist = 10
 
     def __init__(
         self,
-        brain_id,
-        sites_prefix,
-        swcs_path,
-        annotated_only=False,
-        class_ratios=(0.5, 0.5),
-        graph_config=None,
-        img_config=None,
-        max_brain_examples=None,
-        random_nonmerge_site_prob=0.5,
-        rebalance_classes=True,
-        subgraph_depth=100,
+        brain_id: str,
+        sites_prefix: str,
+        swcs_path: str,
+        *,
+        graph_config: GraphConfig,
+        annotated_only: bool = False,
     ):
-        """Initialize sampling settings and load this brain's site tables."""
-        self.annotated_only = annotated_only
+        """Load fragments and annotations without reading image data."""
         self.brain_id = brain_id
-        self.class_ratios = class_ratios
-        self.max_brain_examples = max_brain_examples
-        self.random_nonmerge_site_prob = (
-            0 if annotated_only else random_nonmerge_site_prob
+        self.annotated_only = annotated_only
+        self.graph = FragmentsGraph(
+            anisotropy=graph_config.anisotropy,
+            min_cable_length=graph_config.min_cable_length,
+            node_spacing=graph_config.node_spacing,
+            prune_depth=graph_config.prune_depth,
+            use_anisotropy=graph_config.use_anisotropy,
+            verbose=graph_config.verbose,
         )
-        self.rebalance_classes = rebalance_classes
-        self.subgraph_depth = subgraph_depth
+        self.graph.load(swcs_path)
 
-        # Load the graph and initialize lazy feature caches.
-        self.graph = self.load_fragments(graph_config, swcs_path)
-        self.ignore_fragments = set()
-        self._branching_nodes = None
-        self._all_nodes = None
-        self._tree_cache = {}
-
-        # Snap the annotated sites to the fragment graph.
-        self.merge_sites = self.load_sites(
+        # Both annotation sets use the same fragment coordinates.
+        self.merge_sites = self._load_sites(
             os.path.join(sites_prefix, "merge_sites")
         )
-        self.nonmerge_sites = self.load_sites(
+        self.nonmerge_sites = self._load_sites(
             os.path.join(sites_prefix, "nonmerge_sites")
         )
 
-        # Open image data only for models that use it.
-        self.patch_loader = (
-            DetectionPatchLoader(self.graph, img_config)
-            if img_config
-            else None
+    def _load_sites(self, path: str) -> pd.DataFrame:
+        """Snap the first point of each SWC to its nearest fragment node."""
+        swcs = Reader(verbose=False)(path)
+        xyz = [swc["xyz"][0] for swc in swcs]
+        dists, nodes = self.graph.kdtree.query(np.asarray(xyz).reshape(-1, 3))
+
+        # Retain the annotation coordinates and the reader's site order.
+        sites = pd.DataFrame(
+            {
+                "xyz": xyz,
+                "node": nodes,
+                "filename": [swc["swc_name"] for swc in swcs],
+            }
         )
-
-        self.set_merge_site_info()
-        self.set_giant_components()
-
-    def load_fragments(self, config, swcs_path):
-        """Build the fragment graph using this brain's spatial settings."""
-        graph = FragmentsGraph(
-            anisotropy=config.anisotropy,
-            min_cable_length=config.min_cable_length,
-            node_spacing=config.node_spacing,
-            prune_depth=config.prune_depth,
-            use_anisotropy=config.use_anisotropy,
-            verbose=config.verbose,
-        )
-        graph.load(swcs_path)
-        return graph
-
-    def load_sites(self, sites_prefix):
-        """Read one annotation per SWC and match it to the graph."""
-        swc_reader = Reader(verbose=False)
-        records = [
-            {"xyz": swc_dict["xyz"][0], "filename": swc_dict["swc_name"]}
-            for swc_dict in swc_reader(sites_prefix)
-        ]
-        return self.sites_frame(records)
-
-    def sites_frame(self, records):
-        """
-        Builds a site table, snapping each site to its nearest node and
-        dropping sites farther than "max_snap_dist".
-        """
-        sites = list()
-        n_far = 0
-        for record in records:
-            xyz = np.asarray(record["xyz"])
-            dd, ii = self.kdtree.query(xyz)
-            if dd > self.max_snap_dist:
-                n_far += 1
-                continue
-            sites.append(
-                {"xyz": xyz, "node": ii, "filename": record["filename"]}
-            )
-        if n_far:
+        keep = dists <= self.max_snap_dist
+        if not keep.all():
             print(
-                f"   Dropped {n_far} sites farther than "
-                f"{self.max_snap_dist} from any fragment node"
+                f"{self.brain_id}: dropped {(~keep).sum()} sites farther than "
+                f"{self.max_snap_dist} µm from any fragment node"
             )
-        return pd.DataFrame(sites, columns=["xyz", "node", "filename"])
+        return sites.loc[keep].reset_index(drop=True)
 
-    def set_merge_site_info(self):
-        """Index known merges to exclude nearby negative candidates."""
-        if len(self.merge_sites) > 0:
-            xyz_arr = np.vstack(self.merge_sites["xyz"])
-            self.merge_sites_kdtree = KDTree(xyz_arr)
-        else:
-            self.merge_sites_kdtree = None
+    def freeze_nonmerge_sites(
+        self, neg_multiplier: int, seed: int | None = None
+    ) -> None:
+        """Keep all annotations and fill any shortfall with fixed negatives."""
+        target = neg_multiplier * len(self.merge_sites)
+        n_add = target - len(self.nonmerge_sites)
+        if self.annotated_only or n_add <= 0:
+            return
 
-    def set_giant_components(self):
-        """
-        Marks fragments with more cable than "giant_component_cable_length"
-        so that random nonmerge sites are not drawn from them. A fragment
-        that large is usually several neurons merged together, so a random
-        site on it is likely to be an unlabeled merge. Training an
-        image-only merge model on such negatives does not converge.
-        """
-        max_cable = self.giant_component_cable_length
-        for nodes in map(list, rx.connected_components(self.graph)):
-            root = util.sample_once(nodes)
-            if self.cable_length(max_depth=max_cable, root=root) > max_cable:
-                self.ignore_fragments.add(self.node_component_id[root])
-
-    # --- Site Retrieval ---
-    def __getitem__(self, idx):
-        node, label = self.get_site(idx)
-        subgraph = self.rooted_subgraph(node, self.subgraph_depth)
-        _, patches = self.patch_loader(node)
-        return patches, subgraph, label
-
-    def get_example(self, idx, modality="image_graph", graph_transform=None):
-        """Loads only inputs needed for modality, building TreeSample here."""
-        node, label = self.get_site(idx)
-
-        # Image only
-        if modality == "image":
-            _, patches = self.patch_loader(node)
-            return patches, None, label
-
-        # Graph only
-        if modality == "graph":
-            return None, self._load_tree(node, graph_transform), label
-
-        # Multimodal (image + graph)
-        patches, tree = self._load_multimodal(node, graph_transform)
-        return patches, tree, label
-
-    def _can_cache_tree(self, graph_transform):
-        """Returns True when fixed sites allow reusing unaugmented trees."""
-        return self.random_nonmerge_site_prob == 0 and (
-            graph_transform is None
-            or isinstance(graph_transform, TreeSampleTransforms)
+        # Build sampling indexes only for brains needing extra negatives.
+        sampler = _NonmergeSampler(self.graph, self.merge_sites, seed)
+        nodes = [sampler.sample_node() for _ in range(n_add)]
+        generated = pd.DataFrame(
+            {
+                "node": nodes,
+                "xyz": list(self.graph.node_xyz[nodes]),
+                "filename": "random",
+            }
         )
 
-    def _load_tree(self, node, graph_transform):
-        """Extracts a TreeSample for node, caching fixed sites when safe."""
-        # Fast path: reuse cached TreeSample
-        if self._can_cache_tree(graph_transform):
-            tree = self._tree_cache.get(node)
-            if tree is None:
-                subgraph = self.rooted_subgraph(node, self.subgraph_depth)
-                tree = subgraph_to_tree_sample(subgraph, 0)
-                self._tree_cache[node] = tree
-            return graph_transform(tree) if graph_transform else tree
-
-        # Extract and augment subgraph on the fly
-        subgraph = self.rooted_subgraph(node, self.subgraph_depth)
-        if graph_transform is not None:
-            subgraph.node_xyz = graph_transform(subgraph.node_xyz)
-        return subgraph_to_tree_sample(subgraph, 0)
-
-    def _load_multimodal(self, node, graph_transform):
-        """Loads image patch and TreeSample without redundant graph BFS."""
-        # Fast path: reuse cached TreeSample when fixed
-        if self._can_cache_tree(graph_transform):
-            if node in self._tree_cache:
-                _, patches = self.patch_loader(node)
-                tree = self._tree_cache[node]
-            else:
-                _, patches, tree = self.patch_loader(
-                    node, subgraph_radius=self.subgraph_depth
-                )
-                self._tree_cache[node] = tree
-            return patches, graph_transform(tree) if graph_transform else tree
-
-        # Single subgraph pass shared between mask and TreeSample
-        _, patches, tree = self.patch_loader(
-            node,
-            subgraph_radius=self.subgraph_depth,
-            graph_transform=graph_transform,
-        )
-        return patches, tree
-
-    def get_site(self, idx):
-        """Resolve a signed epoch index to a graph node and binary label."""
-        if idx >= 0:
-            return self.merge_sites["node"][idx], 1
-        if np.random.random() < self.random_nonmerge_site_prob:
-            return self.get_random_nonmerge_site()
-        row = -idx - 1
-        if row < len(self.nonmerge_sites):
-            return self.nonmerge_sites["node"][row], 0
-        return self.get_random_nonmerge_site()
-
-    def get_random_nonmerge_site(self):
-        """Favor branch points but allow uniform sampling across the graph."""
-        if self._all_nodes is None:
-            self._all_nodes = list(self.node_indices())
-            self._branching_nodes = list(self.branching_nodes())
-        use_branch = (
-            np.random.random() < self.random_branching_site_probability
-        )
-        nodes = self._branching_nodes if use_branch else self._all_nodes
-
-        # Bound rejection sampling on graphs with few valid negatives.
-        for _ in range(101):
-            node = util.sample_once(nodes or self._all_nodes)
-            if self.is_valid_nonmerge_site(node):
-                return node, 0
-        return util.sample_once(self._all_nodes), 0
-
-    # --- Fixed site pools ---
-    def add_nonmerge_sites(self, num_sites):
-        """Prepend generated negatives to the existing site table."""
-        records = []
-        for _ in range(num_sites):
-            node, _ = self.get_random_nonmerge_site()
-            records.append(
-                {
-                    "node": node,
-                    "xyz": self.node_xyz[node],
-                    "filename": "random",
-                }
-            )
-        generated = pd.DataFrame(records)
-        if len(self.nonmerge_sites):
+        # Generated negatives precede annotated ones in staged packs.
+        if not self.nonmerge_sites.empty:
             generated = pd.concat(
                 [generated, self.nonmerge_sites], ignore_index=True
             )
         self.nonmerge_sites = generated
 
-    def freeze_nonmerge_sites(self, neg_multiplier, seed=None):
-        """Fill the fixed pool to the target count of negatives per merge."""
-        self.random_nonmerge_site_prob = 0
-        target = neg_multiplier * len(self.merge_sites)
-        n_add = target - len(self.nonmerge_sites)
-        if self.annotated_only or n_add <= 0:
-            return
-        if seed is None:
-            self.add_nonmerge_sites(n_add)
-            return
 
-        # Keep the fixed pool independent of the training RNG streams.
-        py_state = random.getstate()
-        np_state = np.random.get_state()
-        try:
-            random.seed(seed)
-            np.random.seed(seed)
-            self.add_nonmerge_sites(n_add)
-        finally:
-            random.setstate(py_state)
-            np.random.set_state(np_state)
+class _NonmergeSampler:
+    """Sample branch-biased negatives away from known or likely merges."""
 
-    def is_valid_nonmerge_site(self, node):
-        """Avoid likely unlabeled merges and sites near known errors."""
-        if self.degree(node) > 3:
-            return False
-        if self.node_component_id[node] in self.ignore_fragments:
-            return False
-        if self._has_nearby_branching(node):
-            return False
-        if self.merge_sites_kdtree is None:
-            return True
-        dist, _ = self.merge_sites_kdtree.query(self.node_xyz[node])
-        return dist >= 100
+    max_cable_length_um = 30_000
+    min_merge_dist_um = 100
+    min_fork_dist_um = 30
+    branch_probability = 0.7
 
-    def _has_nearby_branching(self, root, max_depth=30):
-        queue = [(root, 0)]
-        visited = {root}
-        while queue:
-            # Visit node
-            i, d_i = queue.pop()
-            if self.degree(i) >= 3 and i != root:
-                return True
-
-            # Update queue
-            for j in self.neighbors(i):
-                d_j = d_i + self.dist(i, j)
-                if j not in visited and d_j < max_depth:
-                    queue.append((j, d_j))
-                    visited.add(j)
-        return False
-
-    # --- Epoch sampling ---
-    def _epoch_sizes(self):
-        """Return selected class counts and the negative candidate count."""
-        n_pos = len(self.merge_sites)
-        available = len(self.nonmerge_sites)
-        pos_ratio, neg_ratio = self.class_ratios
-        target = int(n_pos * neg_ratio / pos_ratio)
-
-        # Reserve slots for negatives generated on demand.
-        if not self.annotated_only:
-            if self.random_nonmerge_site_prob > 0:
-                available = max(available, target)
-            elif not available:
-                available = n_pos
-
-        # Use the same capped counts for __len__ and sample_indices.
-        n_neg = min(target, available) if self.rebalance_classes else available
-        n_pos, n_neg = merge_sites.cap_class_counts(
-            n_pos, n_neg, self.max_brain_examples
-        )
-        return n_pos, n_neg, available
-
-    def sample_indices(self):
-        """Draw signed row indices for get_site, negatives before positives."""
-        n_pos, n_neg, available = self._epoch_sizes()
-        return merge_sites.sample_live_sites(
-            self.merge_sites, self.nonmerge_sites, n_pos, n_neg, available
+    def __init__(
+        self,
+        graph: FragmentsGraph,
+        merge_sites: pd.DataFrame,
+        seed: int | None,
+    ):
+        self.graph = graph
+        self.nodes = list(graph.node_indices())
+        self.branches = graph.branching_nodes() or self.nodes
+        self.merge_kdtree = KDTree(np.stack(merge_sites["xyz"]))
+        self.on_giant_fragment = (
+            graph.node_cable_lengths() > self.max_cable_length_um
         )
 
-    def __getattr__(self, name):
-        return getattr(self.graph, name)
+        # Preserve the two sampling streams without reseeding training code.
+        self.branch_rng = np.random.RandomState(seed)
+        self.node_rng = random.Random(seed)
 
-    def __len__(self):
-        n_pos, n_neg, _ = self._epoch_sizes()
-        return n_pos + n_neg
+    def sample_node(self) -> int:
+        """Favor branch points, with bounded retries on sparse graphs."""
+        use_branch = self.branch_rng.random() < self.branch_probability
+        nodes = self.branches if use_branch else self.nodes
+        for _ in range(101):
+            node = self.node_rng.choice(nodes)
+            if self._is_valid(node):
+                return node
+        return self.node_rng.choice(self.nodes)
 
-    def __repr__(self):
-        return (
-            "BrainDataset("
-            f"brain_id={self.brain_id}, "
-            f"annotated_only={self.annotated_only}, "
-            f"n_examples={len(self)}, "
-            f"n_pos_examples={len(self.merge_sites)}, "
-            f"n_neg_examples={len(self.nonmerge_sites)})"
+    def _is_valid(self, node: int) -> bool:
+        """Exclude giant fragments, nearby merges and neighboring forks."""
+        graph = self.graph
+        if self.on_giant_fragment[node] or graph.degree(node) > 3:
+            return False
+        dist, _ = self.merge_kdtree.query(graph.node_xyz[node])
+        if dist < self.min_merge_dist_um:
+            return False
+        return not any(
+            i != node and graph.degree(i) >= 3
+            for i in graph.nodes_within_distance(node, self.min_fork_dist_um)
         )

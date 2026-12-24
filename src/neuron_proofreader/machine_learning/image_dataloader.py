@@ -14,9 +14,6 @@ import numpy as np
 import tensorstore as ts
 
 from neuron_proofreader.configs import ImageConfig
-from neuron_proofreader.machine_learning.image_augmentation import (
-    ImageTransforms,
-)
 from neuron_proofreader.utils import geometry_util, img_util, io_util
 from neuron_proofreader.utils.graph_util import subgraph_to_tree_sample
 
@@ -169,8 +166,6 @@ class PatchLoader(ABC):
     A class for reading image patches and generating segment masks.
     """
 
-    max_voxel_shift = 5
-
     def __init__(self, graph, img_config):
         """
         Instantiates a PatchLoader object.
@@ -185,7 +180,6 @@ class PatchLoader(ABC):
         self.config = img_config or ImageConfig()
         self.graph = graph
         self.img = TensorStoreImage(img_config.img_path)
-        self.transform = ImageTransforms() if self.config.transform else None
 
     # --- Abstract Interface ---
     @abstractmethod
@@ -306,13 +300,6 @@ class PatchLoader(ABC):
     def __getattr__(self, name):
         return getattr(self.config, name)
 
-    def adjust_voxel(self, voxel):
-        if self.transform:
-            voxel += np.random.randint(
-                -self.max_voxel_shift, self.max_voxel_shift + 1, size=3
-            )
-        return voxel
-
     def get_foreground_nodes(self, node, radius):
         xyz = self.graph.node_xyz[node]
         nodes = self.graph.kdtree.query_ball_point(xyz, radius)
@@ -338,10 +325,8 @@ class DetectionPatchLoader(PatchLoader):
         return center, raw, mask
 
     # --- Implementation of Abstract Interface ---
-    def __call__(
-        self, node, read=None, subgraph_radius=None, graph_transform=None
-    ):
-        """Loads image+mask patch, optionally reusing subgraph for tree."""
+    def __call__(self, node, read=None, subgraph_radius=None):
+        """Load the patch and reuse the mask traversal for its tree."""
         future, center, shape = read or self.read_async(node)
         img = self.finish_read(future, center, shape)
 
@@ -357,14 +342,10 @@ class DetectionPatchLoader(PatchLoader):
             img = img_util.resize(img, self.patch_shape)
             mask = img_util.resize_nearest(mask, self.patch_shape)
         patches = self.stack(img, mask)
-        if self.transform:
-            patches = self.transform(patches)
         if subgraph_radius is None:
             return node, patches
         if subgraph_radius < depth:
             subgraph = subgraph.rooted_subgraph(0, subgraph_radius)
-        if graph_transform is not None:
-            subgraph.node_xyz = graph_transform(subgraph.node_xyz)
         return node, patches, subgraph_to_tree_sample(subgraph, 0)
 
     def read_async(self, node):
@@ -373,9 +354,7 @@ class DetectionPatchLoader(PatchLoader):
         return self.img.read_async(center, shape), center, shape
 
     def compute_patch_specs(self, node):
-        voxel = self.graph.node_voxel(node)
-        voxel = self.adjust_voxel(voxel)
-        return voxel, self.fov_merge or self.patch_shape
+        return self.graph.node_voxel(node), self.fov_merge or self.patch_shape
 
 
 class DetectionBatchLoader(PatchLoader):
