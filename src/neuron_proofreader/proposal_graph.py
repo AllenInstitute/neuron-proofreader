@@ -12,6 +12,7 @@ information into the graph structure.
 """
 
 from collections import defaultdict
+from itertools import chain
 
 import numpy as np
 import rustworkx as rx
@@ -201,10 +202,33 @@ class ProposalGraph(FragmentsGraph):
         return old_to_new
 
     def is_mergeable(self, i, j):
-        one_leaf = self.degree(i) == 1 or self.degree(j) == 1
-        not_branching = self.degree(i) < 3 and self.degree(j) < 3
-        both_somas = self.is_soma(i) and self.is_soma(j)
-        return not both_somas and (one_leaf and not_branching)
+        """Check live degrees before committing a single merge."""
+        if self.is_soma(i) and self.is_soma(j):
+            return False
+        return self._valid_endpoints(self.degree(i), self.degree(j))
+
+    @staticmethod
+    def _valid_endpoints(degree_i, degree_j):
+        """Require a leaf and no branch point, for one pair or a batch."""
+        has_leaf = (degree_i == 1) | (degree_j == 1)
+        return has_leaf & (degree_i <= 2) & (degree_j <= 2)
+
+    def proposal_status(self, proposals):
+        """Return mergeable and permanently blocked masks in proposal order."""
+        # Rustworkx exposes scalar degrees. Read each active endpoint once.
+        endpoints = np.fromiter(chain.from_iterable(proposals), dtype=int)
+        nodes, idxs = np.unique(endpoints, return_inverse=True)
+        degrees = np.fromiter(map(self.degree, nodes.tolist()), dtype=int)
+        degree_i, degree_j = degrees[idxs].reshape(-1, 2).T
+
+        # Unscored proposals can still be discarded after a nearby merge.
+        components = self.node_component_id[endpoints].reshape(-1, 2)
+        somas = np.isin(components, list(self.soma_component_ids))
+        valid = self._valid_endpoints(degree_i, degree_j)
+        mergeable = valid & ~somas.all(axis=1)
+        same_component = components[:, 0] == components[:, 1]
+        blocked = same_component | (degree_i > 2) | (degree_j > 2)
+        return mergeable, blocked
 
     def is_single_proposal(self, proposal):
         """

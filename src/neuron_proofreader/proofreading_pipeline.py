@@ -37,8 +37,8 @@ class ProofreadPipeline:
     def __init__(
         self,
         swcs_path,
-        graph_config,
-        img_config,
+        graph_cfg,
+        img_cfg,
         output_dir,
         device="cuda",
         log_preamble="",
@@ -52,9 +52,9 @@ class ProofreadPipeline:
         ----------
         swcs_path : str
             Path to SWC files to be loaded into graph.
-        graph_config : GraphConfig
+        graph_cfg : GraphConfig
             Config object that contains parameters for building graph.
-        img_config : ImageConfig
+        img_cfg : ImageConfig
             Config object that contains parameters for processing images.
         output_dir : str
             Directory where the results of the inference will be saved.
@@ -66,7 +66,7 @@ class ProofreadPipeline:
         """
         # Instance attributes
         self.device = device
-        self.img_config = img_config
+        self.img_cfg = img_cfg
         self.output_dir = output_dir
         self.step_cnt = 0
 
@@ -77,9 +77,9 @@ class ProofreadPipeline:
         self.log(log_preamble)
 
         # Load data
-        self.load_graph(graph_config, swcs_path, soma_centroids)
+        self.load_graph(graph_cfg, swcs_path, soma_centroids)
 
-    def load_graph(self, config, swcs_path, soma_centroids):
+    def load_graph(self, graph_cfg, swcs_path, soma_centroids):
         """
         Loads a graph from the given fragments.
 
@@ -87,24 +87,24 @@ class ProofreadPipeline:
         ----------
         swcs_path : str
             Path to SWC files to be loaded into graph.
-        config : GraphConfig
+        graph_cfg : GraphConfig
             Configuration object that contains parameters for building graph.
         """
         # Load data
         t0 = time()
         self.log("Build Graph")
         self.graph = ProposalGraph(
-            anisotropy=config.anisotropy,
-            min_cable_length=config.min_cable_length,
-            node_spacing=config.node_spacing,
-            use_anisotropy=config.use_anisotropy,
-            verbose=config.verbose,
+            anisotropy=graph_cfg.anisotropy,
+            min_cable_length=graph_cfg.min_cable_length,
+            node_spacing=graph_cfg.node_spacing,
+            use_anisotropy=graph_cfg.use_anisotropy,
+            verbose=graph_cfg.verbose,
         )
         self.graph.load(swcs_path)
         self.graph.load_somas(soma_centroids)
 
         # Remove doubled fragments
-        if config.remove_doubles:
+        if graph_cfg.remove_doubles:
             geometry_util.remove_doubles(self.graph, 200)
 
         # Save original graph state
@@ -153,8 +153,8 @@ class ProofreadPipeline:
     def learned_split_detection(
         self,
         model,
-        proposals_config,
-        split_config,
+        proposals_cfg,
+        split_cfg,
         save_fragments=True,
     ):
         """
@@ -164,20 +164,20 @@ class ProofreadPipeline:
         ----------
         model : torch.nn.Module
             Trained model used to classify proposals.
-        proposals_config : ProposalsConfig
+        proposals_cfg : ProposalsConfig
             Config object with settings for proposal generation.
-        split_config : SplitInferenceConfig
+        split_cfg : SplitInferenceConfig
             Config object with settings for split inference.
         save_fragments : bool, optional
             If True, saves the corrected graph SWCs into the step directory.
             Default is True.
         """
         # Step initializations
-        assert split_config.batch_size, "split_config.batch_size must be set!"
+        assert split_cfg.batch_size, "split_cfg.batch_size must be set!"
         self.step_cnt += 1
         self.log(f"\nStep {self.step_cnt}: Learned Split Detection")
-        img_config = self._img_config(
-            split_config.patch_shape, percentiles=split_config.percentiles
+        img_cfg = self._img_cfg(
+            split_cfg.patch_shape, percentiles=split_cfg.percentiles
         )
         step_output = self._step_dir(LearnedSplitProofreader.step_name)
 
@@ -185,18 +185,18 @@ class ProofreadPipeline:
         proofreader = LearnedSplitProofreader(
             self.graph,
             model,
-            img_config,
+            img_cfg,
             step_output,
-            batch_size=split_config.batch_size,
-            subgraph_radius=split_config.subgraph_radius,
+            batch_size=split_cfg.batch_size,
+            subgraph_radius=split_cfg.subgraph_radius,
             device=self.device,
             log_handle=self.log_handle,
         )
         proofreader(
-            proposals_config,
-            dt=split_config.dt,
-            min_threshold=split_config.min_threshold,
-            removal_threshold=split_config.removal_threshold,
+            proposals_cfg,
+            dt=split_cfg.dt,
+            min_threshold=split_cfg.min_threshold,
+            removal_threshold=split_cfg.removal_threshold,
         )
 
         # Save result
@@ -251,7 +251,7 @@ class ProofreadPipeline:
     def learned_merge_detection(
         self,
         model,
-        merge_config,
+        merge_cfg,
         save_detections=True,
         save_fragments=True,
     ):
@@ -262,7 +262,7 @@ class ProofreadPipeline:
         ----------
         model : torch.nn.Module
             Trained model used to score candidate merge sites.
-        merge_config : MergeInferenceConfig
+        merge_cfg : MergeInferenceConfig
             Config object with settings for merge inference.
         save_detections : bool, optional
             If True, saves detection results to output_dir. Default is True.
@@ -271,31 +271,31 @@ class ProofreadPipeline:
             Default is True.
         """
         # Check that batch size is set
-        if merge_config.batch_size is None:
-            raise ValueError("merge_config.batch_size must be set!")
+        if merge_cfg.batch_size is None:
+            raise ValueError("merge_cfg.batch_size must be set!")
 
         # Step initializations
         self.step_cnt += 1
         self.log(
             f"\nStep {self.step_cnt}: Learned Merge Detection "
-            f"({merge_config.search_mode})"
+            f"({merge_cfg.search_mode})"
         )
-        img_config = self._img_config(merge_config.patch_shape)
+        img_cfg = self._img_cfg(merge_cfg.patch_shape)
         step_output = self._step_dir(MLMergeProofreader.step_name)
 
         # Create dataset
         DatasetClass = (
             DenseSearchDataset
-            if merge_config.search_mode == "dense"
+            if merge_cfg.search_mode == "dense"
             else SparseSearchDataset
         )
         dataset = DatasetClass(
             self.graph,
-            img_config,
-            modality=merge_config.modality,
-            min_search_size=merge_config.min_search_size,
-            prefetch=merge_config.prefetch,
-            subgraph_radius=merge_config.subgraph_radius,
+            img_cfg,
+            modality=merge_cfg.modality,
+            min_search_size=merge_cfg.min_search_size,
+            prefetch=merge_cfg.prefetch,
+            subgraph_radius=merge_cfg.subgraph_radius,
         )
 
         # Run proofreading
@@ -303,9 +303,9 @@ class ProofreadPipeline:
             dataset,
             model,
             step_output,
-            batch_size=merge_config.batch_size,
+            batch_size=merge_cfg.batch_size,
             device=self.device,
-            threshold=merge_config.threshold,
+            threshold=merge_cfg.threshold,
             log_handle=self.log_handle,
         )
         merge_nodes = proofreader()
@@ -344,10 +344,10 @@ class ProofreadPipeline:
         segment_ids = list(self.graph.component_id_to_swc_id.values())
         io_util.write_list(path, segment_ids)
 
-    def _img_config(self, patch_shape, percentiles=None):
+    def _img_cfg(self, patch_shape, percentiles=None):
         if patch_shape is None and percentiles is None:
-            return self.img_config
-        cfg = copy(self.img_config)
+            return self.img_cfg
+        cfg = copy(self.img_cfg)
         if patch_shape is not None:
             cfg.patch_shape = patch_shape
         if percentiles is not None:

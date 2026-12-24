@@ -47,23 +47,23 @@ class ProposalPatchExtractor:
 
     max_workers = 6
 
-    def __init__(self, graph, img_config, padding=50):
+    def __init__(self, graph, img_cfg, padding=50):
         """
         Parameters
         ----------
         graph : ProposalGraph
             Graph with proposals generated.
-        img_config : ImageConfig
+        img_cfg : ImageConfig
             Image configuration.
         padding : int, optional
             Voxels added around the proposal endpoints when reading the
             patch. Default is 50.
         """
         self.graph = graph
-        self.mask_kernel_size = img_config.mask_kernel_size
-        self.patch_shape = img_config.patch_shape
-        self.patch_loader = ProposalPatchLoader(graph, img_config, padding)
-        self.transform = img_config.transform
+        self.mask_kernel_size = img_cfg.mask_kernel_size
+        self.patch_shape = img_cfg.patch_shape
+        self.patch_loader = ProposalPatchLoader(graph, img_cfg, padding)
+        self.transform = img_cfg.transform
 
         # Patches are resized with torch ops from "max_workers" Python
         # threads. Each thread would otherwise spin up its own intra-op

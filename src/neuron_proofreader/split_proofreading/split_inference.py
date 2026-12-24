@@ -105,7 +105,7 @@ class LearnedSplitProofreader:
         self,
         graph,
         model,
-        img_config,
+        img_cfg,
         output_dir,
         batch_size=32,
         device="cuda",
@@ -116,7 +116,7 @@ class LearnedSplitProofreader:
         # Instance attributes
         self.dataset = ArboristSplitDataset(
             graph,
-            img_config,
+            img_cfg,
             batch_size=batch_size,
             subgraph_radius=subgraph_radius,
         )
@@ -135,7 +135,7 @@ class LearnedSplitProofreader:
 
     def __call__(
         self,
-        proposals_config,
+        proposals_cfg,
         dt=0.1,
         min_threshold=0.8,
         removal_threshold=0.3,
@@ -145,7 +145,7 @@ class LearnedSplitProofreader:
 
         Parameters
         ----------
-        proposals_config : ProposalsConfig
+        proposals_cfg : ProposalsConfig
             Config object with settings for proposal generation.
         dt : float, optional
             Increment that acceptance threshold is lowered by. Default is 0.1.
@@ -158,7 +158,7 @@ class LearnedSplitProofreader:
 
         def run_stage(preds, radius, max_angle=None):
             old_to_new = self.generate_proposals(
-                proposals_config, radius, max_angle=max_angle
+                proposals_cfg, radius, max_angle=max_angle
             )
             preds = self.remap_preds(preds, old_to_new)
             live = set(self.dataset.list_proposals())
@@ -178,16 +178,16 @@ class LearnedSplitProofreader:
         t0 = time()
         preds = dict()
         total_proposals = 0
-        for radius in proposals_config.search_radii():
+        for radius in proposals_cfg.search_radii():
             preds, n_new = run_stage(preds, radius)
             total_proposals += n_new
 
         # Long-range proposal generation and classification
-        if proposals_config.long_range_radius:
+        if proposals_cfg.long_range_radius:
             preds, n_new = run_stage(
                 preds,
-                proposals_config.long_range_radius,
-                max_angle=proposals_config.long_range_angle,
+                proposals_cfg.long_range_radius,
+                max_angle=proposals_cfg.long_range_angle,
             )
             total_proposals += n_new
 
@@ -285,14 +285,14 @@ class LearnedSplitProofreader:
         return preds
 
     # --- Core Routines ---
-    def generate_proposals(self, proposals_config, radius, max_angle=None):
+    def generate_proposals(self, proposals_cfg, radius, max_angle=None):
         """
         Generates proposals for the fragments graph at the given radius,
         keeping existing proposals and skipping rejected pairs.
 
         Parameters
         ----------
-        proposals_config : ProposalsConfig
+        proposals_cfg : ProposalsConfig
             Config object with settings for proposal generation.
         radius : float
             Search radius (in microns).
@@ -310,9 +310,9 @@ class LearnedSplitProofreader:
         cone = f", cone={max_angle:g}°" if max_angle is not None else ""
         self.log(f"\nGenerate Proposals (radius={radius:g}{cone})...")
         kwargs = dict(
-            allow_nonleaf_proposals=proposals_config.allow_nonleaf_proposals,
-            max_proposals_per_leaf=proposals_config.max_proposals_per_leaf,
-            min_size_with_proposals=proposals_config.min_size_with_proposals,
+            allow_nonleaf_proposals=proposals_cfg.allow_nonleaf_proposals,
+            max_proposals_per_leaf=proposals_cfg.max_proposals_per_leaf,
+            min_size_with_proposals=proposals_cfg.min_size_with_proposals,
         )
         if max_angle is None:
             old_to_new = self.dataset.generate_proposals(radius, **kwargs)
@@ -537,30 +537,19 @@ class LearnedSplitProofreader:
         return n_accepts
 
     def remove_proposals(self, preds, threshold):
-        # Remove based on model predictions and mergeability
+        """Reject scored proposals and drop blocked pairs before rescoring."""
+        proposals = self.dataset.list_proposals()
+        mergeable, blocked = self.dataset.proposal_status(proposals)
         cnt = 0
-        for proposal, pred in preds.items():
-            is_valid = self.dataset.is_mergeable(*proposal)
-            if pred < threshold or not is_valid:
-                self.dataset.remove_proposal(proposal)
-                self.dataset.rejected.add(proposal)
-                cnt += 1
-
-        # Sanity check. Proposals within one component can never merge, so
-        # drop them rather than re-score them.
-        for proposal in self.dataset.list_proposals():
-            i, j = proposal
-            same_component = (
-                self.dataset.node_component_id[i]
-                == self.dataset.node_component_id[j]
-            )
-            if (
-                same_component
-                or self.dataset.degree(i) > 2
-                or self.dataset.degree(j) > 2
+        for i, proposal in enumerate(proposals):
+            if proposal in preds and (
+                preds[proposal] < threshold or not mergeable[i]
             ):
-                self.dataset.remove_proposal(proposal)
-                cnt += 1
+                self.dataset.rejected.add(proposal)
+            elif not blocked[i]:
+                continue
+            self.dataset.remove_proposal(proposal)
+            cnt += 1
 
         self.log("Remove Proposals...")
         self.log(f"# Proposals Removed: {cnt}")

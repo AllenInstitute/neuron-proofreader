@@ -166,7 +166,7 @@ class PatchLoader(ABC):
     A class for reading image patches and generating segment masks.
     """
 
-    def __init__(self, graph, img_config):
+    def __init__(self, graph, img_cfg):
         """
         Instantiates a PatchLoader object.
 
@@ -174,12 +174,12 @@ class PatchLoader(ABC):
         ----------
         graph : SkeletonGraph
             Graph used to compute patch voxel coordinates.
-        img_config : ImageConfig or None
+        img_cfg : ImageConfig or None
             Config object with image processing parameters.
         """
-        self.config = img_config or ImageConfig()
+        self.img_cfg = img_cfg or ImageConfig()
         self.graph = graph
-        self.img = TensorStoreImage(img_config.img_path)
+        self.img = TensorStoreImage(self.img_cfg.img_path)
 
     # --- Abstract Interface ---
     @abstractmethod
@@ -251,7 +251,7 @@ class PatchLoader(ABC):
 
     # --- Helpers ---
     def __getattr__(self, name):
-        return getattr(self.config, name)
+        return getattr(self.img_cfg, name)
 
     @staticmethod
     def stack(img, mask):
@@ -332,8 +332,8 @@ class ProposalPatchLoader(PatchLoader):
     contain both proposal endpoints plus padding.
     """
 
-    def __init__(self, graph, img_config, padding=40):
-        super().__init__(graph, img_config)
+    def __init__(self, graph, img_cfg, padding=40):
+        super().__init__(graph, img_cfg)
         self.padding = padding
 
     def __call__(self, proposal, read=None):

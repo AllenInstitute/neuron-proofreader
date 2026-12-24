@@ -35,7 +35,7 @@ class ArboristSplitDataset(IterableDataset):
     def __init__(
         self,
         fragments_graph,
-        img_config,
+        img_cfg,
         batch_size=32,
         prefetch=2,
         subgraph_radius=DEFAULT_SUBGRAPH_RADIUS,
@@ -46,7 +46,7 @@ class ArboristSplitDataset(IterableDataset):
         ----------
         fragments_graph : ProposalGraph
             Graph with proposals generated.
-        img_config : ImageConfig
+        img_cfg : ImageConfig
             Image configuration.
         batch_size : int, optional
             Maximum number of proposals per batch. Default is 32.
@@ -62,9 +62,7 @@ class ArboristSplitDataset(IterableDataset):
         self.batch_size = batch_size
         self.graph = fragments_graph
         self.prefetch = prefetch
-        self.patch_extractor = ProposalPatchExtractor(
-            fragments_graph, img_config
-        )
+        self.patch_extractor = ProposalPatchExtractor(fragments_graph, img_cfg)
         self.tree_extractor = ProposalTreeFeatureExtractor(
             subgraph_radius=subgraph_radius, **tree_kwargs
         )
