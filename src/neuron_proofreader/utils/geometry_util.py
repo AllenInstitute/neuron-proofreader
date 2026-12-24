@@ -229,43 +229,43 @@ def compute_svd(pts, full_matrices=True):
     return svd(pts - np.mean(pts, axis=0), full_matrices=full_matrices)
 
 
-def make_digital_line(p1, p2):
+def make_digital_line(pt1, pt2):
     """Return integer voxels along the segment, including both endpoints."""
-    start = np.asarray(p1, dtype=int)
-    delta = np.asarray(p2, dtype=int) - start
+    start = np.asarray(pt1, dtype=int)
+    delta = np.asarray(pt2, dtype=int) - start
     t = np.linspace(0, 1, np.abs(delta).max() + 1)
     return np.rint(start + t[:, None] * delta).astype(int)
 
 
-def make_digital_lines(p1s, p2s, *, max_voxels=None):
+def make_digital_lines(pt1, pt2, *, max_voxels=None):
     """Rasterize pairs of (N, 3) endpoints into one array of voxels.
 
     Each segment uses the same rounding as make_digital_line, including
     both endpoints and one voxel for a zero-length segment. Limit the
     samples per segment with max_voxels without changing the slope.
     """
-    p1s = np.asarray(p1s, dtype=int).reshape(-1, 3)
-    p2s = np.asarray(p2s, dtype=int).reshape(-1, 3)
+    pt1 = np.asarray(pt1, dtype=int).reshape(-1, 3)
+    pt2 = np.asarray(pt2, dtype=int).reshape(-1, 3)
 
     # Index each voxel by segment and position along that segment.
-    diffs = p2s - p1s
+    diffs = pt2 - pt1
     n = np.max(np.abs(diffs), axis=1)
     counts = n + 1
     if max_voxels is not None:
         counts = np.minimum(counts, max_voxels)
-    seg = np.repeat(np.arange(len(p1s)), counts)
+    seg = np.repeat(np.arange(len(pt1)), counts)
     k = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
 
     # Match linspace rounding and include the exact endpoint.
     t = k * (1.0 / np.maximum(n, 1))[seg]
     t[k == n[seg]] = 1.0
-    return np.round(p1s[seg] + t[:, None] * diffs[seg]).astype(int)
+    return np.round(pt1[seg] + t[:, None] * diffs[seg]).astype(int)
 
 
-def make_line(p1, p2, n_steps):
+def make_line(pt1, pt2, n_steps):
     """Sample n_steps points between the endpoints and truncate to integers."""
     t = np.linspace(0, 1, n_steps)[:, None]
-    return ((1 - t) * p1 + t * p2).astype(int)
+    return ((1 - t) * pt1 + t * pt2).astype(int)
 
 
 def make_voxels_connected(voxels):
