@@ -70,11 +70,9 @@ def write_patch_pack(
     return [row["voxel_zyx"] for row in rows]
 
 
-def tree_pack_path(
-    patch_root: Path, pack_name: str, subgraph_radius: int
-) -> Path:
+def tree_pack_path(patch_root: Path, pack_name: str, tree_radius: int) -> Path:
     """Keep the on-disk ``_trees_d`` suffix for existing tree packs."""
-    return patch_root / f"{pack_name}_trees_d{subgraph_radius}.pt"
+    return patch_root / f"{pack_name}_trees_d{tree_radius}.pt"
 
 
 def save_tree_pack(
@@ -147,7 +145,7 @@ class MergePack:
         root: Path,
         name: str,
         modality: str,
-        subgraph_radius: int,
+        tree_radius: int,
         *,
         split: str | None = None,
     ) -> MergePack:
@@ -177,7 +175,7 @@ class MergePack:
             if patches.shape != (len(sites),) or patches.dtype != dtype:
                 raise ValueError(f"{name}: patch array does not match index")
         if modality != "image":
-            path = tree_pack_path(root, name, subgraph_radius)
+            path = tree_pack_path(root, name, tree_radius)
             trees = load_tree_pack(path, sites)
         return cls(sites, shape, patches, trees)
 
