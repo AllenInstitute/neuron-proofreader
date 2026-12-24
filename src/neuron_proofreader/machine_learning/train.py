@@ -16,9 +16,7 @@ import os
 from typing import Optional
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
-from torch.nn.parallel import DistributedDataParallel
 import torch.optim as optim
 from torch.optim.lr_scheduler import (
     CosineAnnealingLR,
@@ -26,7 +24,6 @@ from torch.optim.lr_scheduler import (
     LinearLR,
     SequentialLR,
 )
-from torch.utils.data.distributed import DistributedSampler
 
 from neuron_proofreader.utils import ml_util
 
@@ -145,26 +142,18 @@ class Trainer:
 
     # --- Training and validation ---
     def run(self, train_dataloader, val_dataloader):
-        """Train and validate each epoch, reporting only on the main rank."""
-        main_rank = getattr(self, "rank", 0) == 0
-        if main_rank:
-            print(
-                "\nExperiment:",
-                os.path.basename(os.path.normpath(self.log_dir)),
-            )
-            dataset = getattr(val_dataloader, "dataset", None)
-            if hasattr(dataset, "save_val_summary"):
-                dataset.save_val_summary(self.log_dir)
+        """Train, validate and report metrics for each epoch."""
+        print(
+            "\nExperiment:", os.path.basename(os.path.normpath(self.log_dir))
+        )
+        dataset = getattr(val_dataloader, "dataset", None)
+        if hasattr(dataset, "save_val_summary"):
+            dataset.save_val_summary(self.log_dir)
 
-        # Distributed samplers need a fresh shuffle on each epoch.
-        sampler = getattr(train_dataloader, "sampler", None)
         for epoch in range(self.max_epochs):
-            if isinstance(sampler, DistributedSampler):
-                sampler.set_epoch(epoch)
             train_metrics = self.train_epoch(train_dataloader)
             val_metrics = self.val_epoch(val_dataloader)
-            if main_rank:
-                self._report_epoch(train_metrics, val_metrics, epoch)
+            self._report_epoch(train_metrics, val_metrics, epoch)
             self.scheduler.step()
 
     def train_epoch(
@@ -371,93 +360,3 @@ class Trainer:
         """
         for key, value in stats.items():
             self.writer.add_scalar(prefix + key, value, epoch)
-
-
-class DistributedTrainer(Trainer):
-    """
-    A subclass of Trainer that uses DistributedDataParallel to train a model.
-    """
-
-    def __init__(
-        self,
-        model,
-        model_name,
-        output_dir,
-        device="cuda",
-        lr=1e-3,
-        max_epochs=200,
-    ):
-        """
-        Instantiates a DistributedTrainer object.
-
-        Parameters
-        ----------
-        model : torch.nn.Module
-            Model that is trained to perform binary classification.
-        model_name : str
-            Name of model used for logging and checkpointing.
-        output_dir : str
-            Directory that tensorboard and model checkpoints are written to.
-        lr : float, optional
-            Learning rate. Default is 1e-3.
-        max_epochs : int, optional
-            Maximum number of training epochs. Default is 200.
-        """
-        # Call parent class
-        super().__init__(
-            model,
-            model_name,
-            output_dir,
-            device=device,
-            lr=lr,
-            max_epochs=max_epochs,
-        )
-
-        # Check that multiple GPUs are available
-        msg = "Error: only a single GPU detected in environment!"
-        assert "RANK" in os.environ and "WORLD_SIZE" in os.environ, msg
-
-        # Instance attributes
-        self.local_rank = int(os.environ["LOCAL_RANK"])
-        self.rank = int(os.environ["RANK"])
-        self.world_size = int(os.environ["WORLD_SIZE"])
-
-        # Set up DDP
-        self._setup_ddp()
-
-    def _setup_ddp(self):
-        """
-        Initialize torch.distributed and wrap model in DDP.
-        """
-        # Set device
-        torch.cuda.set_device(self.local_rank)
-        self.device = torch.device(f"cuda:{self.local_rank}")
-
-        # Initialize process group
-        dist.init_process_group(
-            backend="nccl",
-            init_method="env://",
-            world_size=self.world_size,
-            rank=self.rank,
-        )
-
-        # Move model to local rank device
-        self.model = self.model.to(self.device)
-        self.set_contiguous_model()
-
-        # Wrap model in DDP
-        self.model = DistributedDataParallel(
-            self.model,
-            device_ids=[self.local_rank],
-            output_device=self.local_rank,
-            find_unused_parameters=False,
-        )
-        print(f"Initialized rank {self.rank}/{self.world_size}")
-
-    def set_contiguous_model(self):
-        """
-        Ensures all model parameters are stored in contiguous memory.
-        """
-        for p in self.model.parameters():
-            if not p.is_contiguous():
-                p.data = p.contiguous()
