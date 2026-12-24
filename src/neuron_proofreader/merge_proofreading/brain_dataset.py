@@ -32,10 +32,6 @@ class BrainDataset:
         no random nonmerge sites are ever sampled for this brain.
     subgraph_depth : float
         Radius (in microns) used when extracting rooted subgraphs.
-    cache : PatchCache, optional
-        On-disk cache of image windows around sites. If it holds a site
-        manifest, the merge and nonmerge sites are restored from it (so the
-        nonmerge pool is fixed) instead of being loaded from "sites_prefix".
     """
 
     giant_component_cable_length = 30000
@@ -55,12 +51,10 @@ class BrainDataset:
         random_nonmerge_site_prob=0.5,
         rebalance_classes=True,
         subgraph_depth=100,
-        cache=None,
     ):
         """Initialize sampling settings and load this brain's site tables."""
         self.annotated_only = annotated_only
         self.brain_id = brain_id
-        self.cache = cache
         self.class_ratios = class_ratios
         self.max_brain_examples = max_brain_examples
         self.random_nonmerge_site_prob = (
@@ -76,23 +70,17 @@ class BrainDataset:
         self._all_nodes = None
         self._tree_cache = {}
 
-        # Restore a frozen site pool or snap the original annotations.
-        if cache is not None and cache.has_sites():
-            sites = cache.load_sites()
-            self.merge_sites = self.sites_frame(sites["merge_sites"])
-            self.nonmerge_sites = self.sites_frame(sites["nonmerge_sites"])
-            self.random_nonmerge_site_prob = 0
-        else:
-            self.merge_sites = self.load_sites(
-                os.path.join(sites_prefix, "merge_sites")
-            )
-            self.nonmerge_sites = self.load_sites(
-                os.path.join(sites_prefix, "nonmerge_sites")
-            )
+        # Snap the annotated sites to the fragment graph.
+        self.merge_sites = self.load_sites(
+            os.path.join(sites_prefix, "merge_sites")
+        )
+        self.nonmerge_sites = self.load_sites(
+            os.path.join(sites_prefix, "nonmerge_sites")
+        )
 
         # Open image data only for models that use it.
         self.patch_loader = (
-            DetectionPatchLoader(self.graph, img_config, cache=cache)
+            DetectionPatchLoader(self.graph, img_config)
             if img_config
             else None
         )
@@ -285,27 +273,8 @@ class BrainDataset:
             )
         self.nonmerge_sites = generated
 
-    def prepare_nonmerge_sites(self, mode, val_multiplier, cache_multiplier):
-        """Use cached sites or freeze the appropriate pool for this split."""
-        if self.cache is not None and self.cache.has_sites():
-            if mode == "Val":
-                self.trim_nonmerge_sites(val_multiplier)
-            return
-
-        # Validation must sample the same sites on every run.
-        if mode == "Val":
-            self.freeze_nonmerge_sites(val_multiplier, seed=int(self.brain_id))
-        elif self.cache is not None:
-            self.freeze_nonmerge_sites(cache_multiplier)
-        if self.cache is not None:
-            self.cache.save_sites(self.merge_sites, self.nonmerge_sites)
-
     def freeze_nonmerge_sites(self, neg_multiplier, seed=None):
-        """
-        Replaces per-epoch random negative sampling with a fixed pool of
-        "neg_multiplier" nonmerge sites per merge site, so every example
-        maps to a site that can be cached.
-        """
+        """Fill the fixed pool to the target count of negatives per merge."""
         self.random_nonmerge_site_prob = 0
         target = neg_multiplier * len(self.merge_sites)
         n_add = target - len(self.nonmerge_sites)
@@ -325,22 +294,6 @@ class BrainDataset:
         finally:
             random.setstate(py_state)
             np.random.set_state(np_state)
-
-    def trim_nonmerge_sites(self, neg_multiplier):
-        """
-        Reduces a nonmerge pool restored from a cache built with a larger
-        multiplier to "neg_multiplier" sites per merge site. Annotated sites
-        are kept; random sites are dropped from the end so the pool stays
-        fixed across runs.
-        """
-        n_keep = neg_multiplier * len(self.merge_sites)
-        n_drop = len(self.nonmerge_sites) - n_keep
-        if n_drop > 0:
-            is_random = self.nonmerge_sites["filename"] == "random"
-            drop = self.nonmerge_sites.index[is_random][-n_drop:]
-            self.nonmerge_sites = self.nonmerge_sites.drop(drop).reset_index(
-                drop=True
-            )
 
     def is_valid_nonmerge_site(self, node):
         """Avoid likely unlabeled merges and sites near known errors."""

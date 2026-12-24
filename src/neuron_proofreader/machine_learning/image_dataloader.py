@@ -171,7 +171,7 @@ class PatchLoader(ABC):
 
     max_voxel_shift = 5
 
-    def __init__(self, graph, img_config, cache=None):
+    def __init__(self, graph, img_config):
         """
         Instantiates a PatchLoader object.
 
@@ -181,13 +181,7 @@ class PatchLoader(ABC):
             Graph used to compute patch voxel coordinates.
         img_config : ImageConfig or None
             Config object with image processing parameters.
-        cache : PatchCache, optional
-            On-disk cache of raw windows around sites. Reads are served from
-            the cache when possible and fall back to the image on a miss.
-            Default is None, in which case every patch is read from the
-            image.
         """
-        self.cache = cache
         self.config = img_config or ImageConfig()
         self.graph = graph
         self.img = TensorStoreImage(img_config.img_path)
@@ -348,14 +342,8 @@ class DetectionPatchLoader(PatchLoader):
         self, node, read=None, subgraph_radius=None, graph_transform=None
     ):
         """Loads image+mask patch, optionally reusing subgraph for tree."""
-        if read is not None:
-            future, center, shape = read
-            img = self.finish_read(future, center, shape)
-        elif self.cache is None:
-            center, shape = self.compute_patch_specs(node)
-            img = self.read_image(center, shape)
-        else:
-            center, shape, img = self.read_cached_image(node)
+        future, center, shape = read or self.read_async(node)
+        img = self.finish_read(future, center, shape)
 
         subgraph = None
         if subgraph_radius is not None:
@@ -388,53 +376,6 @@ class DetectionPatchLoader(PatchLoader):
         voxel = self.graph.node_voxel(node)
         voxel = self.adjust_voxel(voxel)
         return voxel, self.fov_merge or self.patch_shape
-
-    # --- Cache ---
-    def read_cached_image(self, node):
-        """
-        Reads the preprocessed patch around "node" from the cached window,
-        cropping out the same random shift "compute_patch_specs" applies.
-
-        Returns
-        -------
-        Tuple[numpy.ndarray, Tuple[int], numpy.ndarray]
-            Patch center, patch shape, and preprocessed image patch.
-        """
-        voxel = self.graph.node_voxel(node)
-        shape = self.fov_merge or self.patch_shape
-        window = self.cached_window(voxel, shape)
-
-        center = self.adjust_voxel(voxel)
-        starts = np.subtract(center, voxel) + self.cache.margin
-        img = window[tuple(slice(s, s + n) for s, n in zip(starts, shape))]
-        return center, shape, self.preprocess(img)
-
-    def cached_window(self, voxel, shape):
-        """
-        Gets the raw window of "shape" plus the cache margin around "voxel",
-        reading it from the image and storing it on a cache miss.
-        """
-        window = self.cache.get(voxel, shape)
-        if window is None:
-            window = self.img.read(voxel, self.cache.window_shape(shape))
-            self.cache.put(voxel, shape, window)
-        return window
-
-    def cache_patch(self, node):
-        """
-        Stores the window around "node" if it is not cached yet.
-
-        Returns
-        -------
-        bool
-            True if the window was read from the image, False if cached.
-        """
-        voxel = self.graph.node_voxel(node)
-        shape = self.fov_merge or self.patch_shape
-        if self.cache.contains(voxel, shape):
-            return False
-        self.cached_window(voxel, shape)
-        return True
 
 
 class DetectionBatchLoader(PatchLoader):
