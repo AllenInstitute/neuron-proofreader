@@ -282,7 +282,7 @@ class Trainer:
 
     def check_model_performance(self, stats, epoch):
         """Save the model and its cutoff if validation F1 improves."""
-        f1 = self._checkpoint_f1(stats, epoch)
+        f1 = self._ckpt_f1(stats, epoch)
         if f1 is not None and f1 > self.best_f1:
             self.best_f1 = f1
             self.val_threshold = stats.get("threshold")
@@ -290,7 +290,7 @@ class Trainer:
             return True
         return False
 
-    def _checkpoint_f1(self, stats, epoch) -> Optional[float]:
+    def _ckpt_f1(self, stats, epoch) -> Optional[float]:
         """Return the selected F1, or None if no cutoff meets the floor."""
         if self.enforced_recall is None and self.enforced_precision is None:
             return stats["f1"]
@@ -344,17 +344,17 @@ class Trainer:
         metric_val = self.best_f1
         filename = f"{self.model_name}-{date}-{epoch}-{metric_val:.4f}.pth"
         path = os.path.join(self.log_dir, filename)
-        state = {
+        ckpt = {
             "config": self.model.config,
             "state_dict": self.model.state_dict(),
         }
         if self.val_threshold is not None:
-            state["val_threshold"] = self.val_threshold
+            ckpt["val_threshold"] = self.val_threshold
             if self.enforced_precision is not None:
-                state["enforced_precision"] = self.enforced_precision
+                ckpt["enforced_precision"] = self.enforced_precision
             else:
-                state["enforced_recall"] = self.enforced_recall
-        torch.save(state, path)
+                ckpt["enforced_recall"] = self.enforced_recall
+        torch.save(ckpt, path)
 
     def update_tensorboard(self, stats, epoch, prefix):
         """
