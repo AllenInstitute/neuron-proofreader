@@ -208,26 +208,26 @@ class ProposalGraph(FragmentsGraph):
         return self._valid_endpoints(self.degree(i), self.degree(j))
 
     @staticmethod
-    def _valid_endpoints(degree_i, degree_j):
+    def _valid_endpoints(deg_i, deg_j):
         """Require a leaf and no branch point, for one pair or a batch."""
-        has_leaf = (degree_i == 1) | (degree_j == 1)
-        return has_leaf & (degree_i <= 2) & (degree_j <= 2)
+        has_leaf = (deg_i == 1) | (deg_j == 1)
+        return has_leaf & (deg_i <= 2) & (deg_j <= 2)
 
     def proposal_status(self, proposals):
         """Return mergeable and permanently blocked masks in proposal order."""
         # Rustworkx exposes scalar degrees. Read each active endpoint once.
         endpoints = np.fromiter(chain.from_iterable(proposals), dtype=int)
         nodes, idxs = np.unique(endpoints, return_inverse=True)
-        degrees = np.fromiter(map(self.degree, nodes.tolist()), dtype=int)
-        degree_i, degree_j = degrees[idxs].reshape(-1, 2).T
+        degs = np.fromiter(map(self.degree, nodes.tolist()), dtype=int)
+        deg_i, deg_j = degs[idxs].reshape(-1, 2).T
 
         # Unscored proposals can still be discarded after a nearby merge.
         components = self.node_component_id[endpoints].reshape(-1, 2)
         somas = np.isin(components, list(self.soma_component_ids))
-        valid = self._valid_endpoints(degree_i, degree_j)
+        valid = self._valid_endpoints(deg_i, deg_j)
         mergeable = valid & ~somas.all(axis=1)
         same_component = components[:, 0] == components[:, 1]
-        blocked = same_component | (degree_i > 2) | (degree_j > 2)
+        blocked = same_component | (deg_i > 2) | (deg_j > 2)
         return mergeable, blocked
 
     def is_single_proposal(self, proposal):
