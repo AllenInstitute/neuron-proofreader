@@ -30,15 +30,15 @@ class ArboristClassifier(BaseModel):
     @classmethod
     def load(cls, path, map_location="cpu"):
         """Restore a morphology-only classifier."""
-        state = torch.load(path, map_location=map_location, weights_only=True)
-        return cls.from_checkpoint(state)
+        ckpt = torch.load(path, map_location=map_location, weights_only=True)
+        return cls.from_ckpt(ckpt)
 
     @classmethod
-    def from_checkpoint(cls, state):
+    def from_ckpt(cls, ckpt):
         """Restore both the encoder and its classifier from one read."""
-        model = cls(state["config"]["arborist"])
+        model = cls(ckpt["config"]["arborist"])
         cls.load_classifier_weights(
-            model.encoder, model.head, state["state_dict"]
+            model.encoder, model.head, ckpt["state_dict"]
         )
         return model
 

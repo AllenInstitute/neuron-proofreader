@@ -18,7 +18,7 @@ from neuron_proofreader.models.encoders import MultimodalEncoder
 from neuron_proofreader.models.multimodal_arborist import (
     MultimodalArborist,
     MultimodalFeatures,
-    unpack_checkpoint,
+    unpack_ckpt,
 )
 from neuron_proofreader.utils.ml_util import FeedForwardNet
 
@@ -91,13 +91,13 @@ class ProofreadingModel(BaseModel):
     @classmethod
     def load(cls, path, map_location="cpu", *, vision_factory=None):
         """Restore this task's encoder and head from one checkpoint."""
-        state = torch.load(path, map_location=map_location, weights_only=True)
-        return cls.from_checkpoint(state, vision_factory=vision_factory)
+        ckpt = torch.load(path, map_location=map_location, weights_only=True)
+        return cls.from_ckpt(ckpt, vision_factory=vision_factory)
 
     @classmethod
-    def from_checkpoint(cls, state, *, vision_factory=None):
+    def from_ckpt(cls, ckpt, *, vision_factory=None):
         """Restore a task without reading its checkpoint twice."""
-        cfg, weights = unpack_checkpoint(state)
+        cfg, weights = unpack_ckpt(ckpt)
         kind = cfg.pop("model_type", None)
         if kind == cls.model_type:
             encoder = MultimodalArborist.from_config(

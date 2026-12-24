@@ -155,8 +155,8 @@ class MultimodalArborist(BaseModel):
     @classmethod
     def load(cls, path, map_location="cpu", *, vision_factory=None):
         """Load independent encoder weights from an encoder or task file."""
-        state = torch.load(path, map_location=map_location, weights_only=True)
-        cfg, weights = unpack_checkpoint(state)
+        ckpt = torch.load(path, map_location=map_location, weights_only=True)
+        cfg, weights = unpack_ckpt(ckpt)
         if "encoder" in cfg:
             cfg = cfg["encoder"]
             weights = {
@@ -169,9 +169,9 @@ class MultimodalArborist(BaseModel):
         return encoder
 
 
-def unpack_checkpoint(state):
+def unpack_ckpt(ckpt):
     """Read current checkpoints and separate older flat benchmark weights."""
-    cfg, weights = dict(state["config"]), state["state_dict"]
+    cfg, weights = dict(ckpt["config"]), ckpt["state_dict"]
     if "fusion_weights" not in weights:
         return cfg, weights
 
