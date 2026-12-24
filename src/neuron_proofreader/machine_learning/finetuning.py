@@ -57,6 +57,13 @@ def warm_start(
 def load_detector(path: Path, device="cpu", *, vision_factory=None):
     """Restore a classifier or proofreading model and its calibration."""
     state = torch.load(path, weights_only=True, map_location="cpu")
+    model = detector_from_checkpoint(state, vision_factory=vision_factory)
+    del state["state_dict"]
+    return model.to(device).eval(), state
+
+
+def detector_from_checkpoint(state: Mapping, *, vision_factory=None):
+    """Build a native detector from an already loaded training checkpoint."""
     cfg = state["config"]
     kind = cfg.get("model_type")
     if kind == "GraphOnly":
@@ -71,8 +78,7 @@ def load_detector(path: Path, device="cpu", *, vision_factory=None):
         )
         cls = SplitModel if split else MergeModel
         model = cls.from_checkpoint(state, vision_factory=vision_factory)
-    del state["state_dict"]
-    return model.to(device).eval(), state
+    return model
 
 
 def _batches(loader):
