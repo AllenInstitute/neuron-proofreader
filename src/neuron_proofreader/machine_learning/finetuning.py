@@ -67,7 +67,7 @@ def detector_from_ckpt(ckpt: Mapping, *, vision_factory=None):
     cfg = ckpt["config"]
     kind = cfg.get("model_type")
     if kind == "GraphOnly":
-        model = ArboristClassifier.from_checkpoint(ckpt)
+        model = ArboristClassifier.from_ckpt(ckpt)
     elif kind == "resnet3d":
         model = ResNet3D18.from_config(cfg)
         model.load_state_dict(ckpt["state_dict"])
@@ -77,7 +77,7 @@ def detector_from_ckpt(ckpt: Mapping, *, vision_factory=None):
             kind is None and "gnn_hidden_dim" in cfg
         )
         cls = SplitModel if split else MergeModel
-        model = cls.from_checkpoint(ckpt, vision_factory=vision_factory)
+        model = cls.from_ckpt(ckpt, vision_factory=vision_factory)
     return model
 
 
@@ -208,7 +208,7 @@ class StagedTrainer(Trainer):
             )
 
         # Infeasible floors have no threshold and cannot win.
-        score = self._checkpoint_f1(stats, epoch)
+        score = self._ckpt_f1(stats, epoch)
         metrics = {"val_loss": stats["loss"], self.metric: score}
         if self.enforced_recall is not None:
             metrics["enforced_recall"] = self.enforced_recall
@@ -275,15 +275,15 @@ class StagedTrainer(Trainer):
             return
 
         # Keep the previous checkpoint until the write succeeds.
-        state = dict(
+        ckpt = dict(
             metrics,
             config=self.model.config,
             state_dict=self.model.state_dict(),
         )
         if run_metadata is not None:
-            state["run"] = run_metadata
+            ckpt["run"] = run_metadata
         tmp = self.directory / "best.tmp"
-        torch.save(state, tmp)
+        torch.save(ckpt, tmp)
         tmp.replace(self.directory / "best.pth")
 
         self.best_epoch = metrics["epoch"]
