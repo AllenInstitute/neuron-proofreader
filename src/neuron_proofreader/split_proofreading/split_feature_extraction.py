@@ -115,8 +115,7 @@ class ProposalPatchExtractor:
         img, offset = self.patch_loader(proposal, read=read)
         mask = np.zeros(img.shape, dtype=np.float32)
         for node in proposal:
-            voxels = self.branch_voxels(node, offset, img.shape)
-            img_util.annotate_voxels(mask, voxels, self.mask_kernel_size)
+            self.patch_loader.annotate_fragment(mask, node, offset)
         i, j = (self.graph.node_local_voxel(n, offset) for n in proposal)
         img_util.annotate_voxels(
             mask, geometry_util.make_digital_line(i, j), self.mask_kernel_size
@@ -129,33 +128,6 @@ class ProposalPatchExtractor:
             patch = self.transform(patch)
         # numpy's float16 cast is slow enough to dominate batch assembly
         return torch.from_numpy(patch).to(torch.float16).numpy()
-
-    def branch_voxels(self, node, offset, shape):
-        """
-        Gets the voxels (in patch coordinates) of the branch containing the
-        given node, clipped to the patch.
-        """
-        # Traverse branch edges inside the patch
-        start_voxel = self.graph.node_local_voxel(node, offset)
-        queue = [(node, start_voxel)]
-        visited = {node}
-        p1s, p2s = [], []
-        while queue:
-            i, voxel_i = queue.pop()
-            for j in self.graph.neighbors(i):
-                if j in visited:
-                    continue
-                voxel_j = self.graph.node_local_voxel(j, offset)
-                if img_util.is_contained(voxel_j, shape):
-                    p1s.append(voxel_i)
-                    p2s.append(voxel_j)
-                    queue.append((j, voxel_j))
-                    visited.add(j)
-
-        # Rasterize branch edges in one vectorized call
-        if not p1s:
-            return np.empty((0, 3), dtype=int)
-        return geometry_util.make_digital_lines(p1s, p2s)
 
 
 # --- Tree samples ---

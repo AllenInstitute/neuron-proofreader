@@ -99,15 +99,11 @@ def annotate_voxels(img, voxels, kernel_size=3, fill_val=1):
     if len(voxels) == 0:
         return
 
-    # Keep centers whose entire kernel fits, including asymmetric even sizes.
-    lower = kernel_size // 2
-    upper = np.asarray(img.shape) - (kernel_size - 1 - lower)
-    voxels = voxels[np.all((voxels >= lower) & (voxels < upper), axis=1)]
-    if len(voxels) == 0:
-        return
-
-    # Fill all kernels in one indexed assignment.
+    # Discard out-of-bounds centers before clipping the kernel at the faces.
+    shape = np.asarray(img.shape)
+    voxels = voxels[np.all((voxels >= 0) & (voxels < shape), axis=1)]
     idx = (voxels[:, None, :] + _kernel_offsets(kernel_size)).reshape(-1, 3)
+    np.clip(idx, 0, shape - 1, out=idx)
     img[idx[:, 0], idx[:, 1], idx[:, 2]] = fill_val
 
 
