@@ -74,7 +74,7 @@ class SearchDataset(IterableDataset, ABC):
     def __init__(
         self,
         graph,
-        img_config,
+        img_cfg,
         modality="image",
         min_search_size=0,
         prefetch=64,
@@ -88,8 +88,8 @@ class SearchDataset(IterableDataset, ABC):
         self.graph = graph
         self.modality = modality
         self.min_size = min_search_size
-        self.patch_loader = self.patch_loader_cls(graph, img_config)
-        self.patch_shape = img_config.patch_shape
+        self.patch_loader = self.patch_loader_cls(graph, img_cfg)
+        self.patch_shape = img_cfg.patch_shape
         self.prefetch = max(1, prefetch)
         self.step_size = step_size or self.default_step_size
         self.subgraph_radius = subgraph_radius

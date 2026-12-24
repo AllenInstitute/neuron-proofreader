@@ -25,19 +25,19 @@ class BrainDataset:
         sites_prefix: str,
         swcs_path: str,
         *,
-        graph_config: GraphConfig,
+        graph_cfg: GraphConfig,
         annotated_only: bool = False,
     ):
         """Load fragments and annotations without reading image data."""
         self.brain_id = brain_id
         self.annotated_only = annotated_only
         self.graph = FragmentsGraph(
-            anisotropy=graph_config.anisotropy,
-            min_cable_length=graph_config.min_cable_length,
-            node_spacing=graph_config.node_spacing,
-            prune_depth=graph_config.prune_depth,
-            use_anisotropy=graph_config.use_anisotropy,
-            verbose=graph_config.verbose,
+            anisotropy=graph_cfg.anisotropy,
+            min_cable_length=graph_cfg.min_cable_length,
+            node_spacing=graph_cfg.node_spacing,
+            prune_depth=graph_cfg.prune_depth,
+            use_anisotropy=graph_cfg.use_anisotropy,
+            verbose=graph_cfg.verbose,
         )
         self.graph.load(swcs_path)
 
