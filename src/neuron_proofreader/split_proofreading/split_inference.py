@@ -537,30 +537,19 @@ class LearnedSplitProofreader:
         return n_accepts
 
     def remove_proposals(self, preds, threshold):
-        # Remove based on model predictions and mergeability
+        """Reject scored proposals and drop blocked pairs before rescoring."""
+        proposals = self.dataset.list_proposals()
+        mergeable, blocked = self.dataset.proposal_status(proposals)
         cnt = 0
-        for proposal, pred in preds.items():
-            is_valid = self.dataset.is_mergeable(*proposal)
-            if pred < threshold or not is_valid:
-                self.dataset.remove_proposal(proposal)
-                self.dataset.rejected.add(proposal)
-                cnt += 1
-
-        # Sanity check. Proposals within one component can never merge, so
-        # drop them rather than re-score them.
-        for proposal in self.dataset.list_proposals():
-            i, j = proposal
-            same_component = (
-                self.dataset.node_component_id[i]
-                == self.dataset.node_component_id[j]
-            )
-            if (
-                same_component
-                or self.dataset.degree(i) > 2
-                or self.dataset.degree(j) > 2
+        for i, proposal in enumerate(proposals):
+            if proposal in preds and (
+                preds[proposal] < threshold or not mergeable[i]
             ):
-                self.dataset.remove_proposal(proposal)
-                cnt += 1
+                self.dataset.rejected.add(proposal)
+            elif not blocked[i]:
+                continue
+            self.dataset.remove_proposal(proposal)
+            cnt += 1
 
         self.log("Remove Proposals...")
         self.log(f"# Proposals Removed: {cnt}")
