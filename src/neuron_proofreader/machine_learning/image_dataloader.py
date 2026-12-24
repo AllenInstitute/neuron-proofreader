@@ -245,14 +245,16 @@ class PatchLoader(ABC):
             mask, line_voxels, self.mask_kernel_size, fill_val=fill_val
         )
 
-    def mask_depth(self, shape):
+    def mask_radius(self, shape):
         """Returns the BFS radius (in microns) needed to cover a patch."""
         return np.sqrt(2) * np.max(shape) / (2 * self.graph.anisotropy.min())
 
     def create_mask(self, center, shape, node, subgraph=None):
         offset = img_util.get_offset(center, shape)
         if subgraph is None:
-            subgraph = self.graph.rooted_subgraph(node, self.mask_depth(shape))
+            subgraph = self.graph.rooted_subgraph(
+                node, self.mask_radius(shape)
+            )
         mask = np.zeros(shape, dtype=np.float32)
         self.annotate_fragment(mask, subgraph, offset, fill_val=1)
         return mask
@@ -332,7 +334,7 @@ class DetectionPatchLoader(PatchLoader):
 
         subgraph = None
         if subgraph_radius is not None:
-            mask_radius = self.mask_depth(shape)
+            mask_radius = self.mask_radius(shape)
             subgraph = self.graph.rooted_subgraph(
                 node, max(mask_radius, subgraph_radius)
             )
