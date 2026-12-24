@@ -237,11 +237,12 @@ def make_digital_line(p1, p2):
     return np.rint(start + t[:, None] * delta).astype(int)
 
 
-def make_digital_lines(p1s, p2s):
+def make_digital_lines(p1s, p2s, *, max_voxels=None):
     """Rasterize pairs of (N, 3) endpoints into one array of voxels.
 
     Each segment uses the same rounding as make_digital_line, including
-    both endpoints and one voxel for a zero-length segment.
+    both endpoints and one voxel for a zero-length segment. Limit the
+    samples per segment with max_voxels without changing the slope.
     """
     p1s = np.asarray(p1s, dtype=int).reshape(-1, 3)
     p2s = np.asarray(p2s, dtype=int).reshape(-1, 3)
@@ -250,6 +251,8 @@ def make_digital_lines(p1s, p2s):
     diffs = p2s - p1s
     n = np.max(np.abs(diffs), axis=1)
     counts = n + 1
+    if max_voxels is not None:
+        counts = np.minimum(counts, max_voxels)
     seg = np.repeat(np.arange(len(p1s)), counts)
     k = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
 

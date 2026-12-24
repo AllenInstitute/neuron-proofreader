@@ -20,6 +20,7 @@ import numpy as np
 import rustworkx as rx
 import torch
 
+from neuron_proofreader.configs import DEFAULT_SUBGRAPH_RADIUS
 from neuron_proofreader.machine_learning.image_dataloader import (
     DetectionBatchLoader,
     DetectionPatchLoader,
@@ -78,7 +79,7 @@ class SearchDataset(IterableDataset, ABC):
         min_search_size=0,
         prefetch=64,
         step_size=None,
-        subgraph_radius=100,
+        subgraph_radius=DEFAULT_SUBGRAPH_RADIUS,
     ):
         # Call parent class
         super().__init__()
@@ -332,14 +333,10 @@ class DenseSearchDataset(SearchDataset):
         return int(site[len(site) // 2])
 
     def extract_site(self, nodes, read):
-        """Crops patches (and TreeSamples if multimodal) for a node batch."""
-        nodes, img, offset = self.patch_loader(nodes, read=read)
-        img = torch.from_numpy(img).float()
-        voxels = np.array([self.node_voxel(i) for i in nodes], dtype=int)
+        """Pair each site-specific patch with its optional TreeSample."""
         items = []
-        for node, center in zip(nodes, voxels - offset):
-            s = img_util.get_slices(center, self.patch_shape)
-            patch = img[(slice(0, 2), *s)].clone()
+        for node, patch in self.patch_loader(nodes, read=read):
+            patch = torch.from_numpy(patch).float()
             if self.modality != "image":
                 sub = self.graph.rooted_subgraph(node, self.subgraph_radius)
                 items.append((node, patch, subgraph_to_tree_sample(sub, 0)))

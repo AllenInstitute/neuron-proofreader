@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, label
 import torch
 import torch.nn.functional as F
 
@@ -48,9 +48,52 @@ class SpatialTransform:
             turns -= turns % 2
         return cls(tuple(crop), flips, turns)
 
-    def __call__(self, volume: np.ndarray) -> np.ndarray:
-        """Apply the sampled crop, reflections and quarter turns as views."""
-        view = volume[self.crop]
+    def _cuts_foreground(self, mask: np.ndarray) -> bool:
+        """A cut can disconnect a branch only if both sides have foreground."""
+        for axis, region in enumerate(self.crop):
+            planes = np.moveaxis(mask, axis, 0)
+            for i in (region.start, region.stop):
+                if (
+                    0 < i < len(planes)
+                    and planes[i - 1].any()
+                    and planes[i].any()
+                ):
+                    return True
+        return False
+
+    def _crop_mask(self, mask: np.ndarray) -> np.ndarray:
+        """Remove branches disconnected from the site by a tighter crop."""
+        cropped = mask[self.crop]
+        if cropped.shape == mask.shape or not self._cuts_foreground(mask):
+            return cropped
+
+        # The site is centered in the stored window, not the shifted crop.
+        root = tuple(n // 2 - s.start for n, s in zip(mask.shape, self.crop))
+        if (
+            not all(0 <= i < n for i, n in zip(root, cropped.shape))
+            or not cropped[root]
+        ):
+            return np.zeros_like(cropped)
+
+        # Label only the foreground box. Diagonal skeleton steps are connected.
+        bounds = []
+        for axes in ((1, 2), (0, 2), (0, 1)):
+            idxs = np.flatnonzero(cropped.any(axis=axes))
+            bounds.append(slice(idxs[0], idxs[-1] + 1))
+        box = tuple(bounds)
+        labels, count = label(cropped[box], structure=np.ones((3, 3, 3)))
+        if count == 1:
+            return cropped
+        site = tuple(i - s.start for i, s in zip(root, box))
+        result = np.zeros_like(cropped)
+        result[box] = labels == labels[site]
+        return result
+
+    def __call__(
+        self, volume: np.ndarray, *, is_mask: bool = False
+    ) -> np.ndarray:
+        """Crop first so images and rooted masks share the same orientation."""
+        view = self._crop_mask(volume) if is_mask else volume[self.crop]
         if self.flips:
             view = np.flip(view, axis=self.flips)
         if self.turns:
@@ -152,4 +195,5 @@ class PatchTransform:
             raw.shape, self.shape, self.max_shift, rng
         )
         img = self.intensity(view(raw), rng)
-        return np.stack((img, view(mask).astype(np.float32, copy=False)))
+        mask = view(mask, is_mask=True)
+        return np.stack((img, mask.astype(np.float32, copy=False)))

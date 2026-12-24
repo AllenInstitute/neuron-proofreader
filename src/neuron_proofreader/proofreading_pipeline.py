@@ -188,6 +188,7 @@ class ProofreadPipeline:
             img_config,
             step_output,
             batch_size=split_config.batch_size,
+            subgraph_radius=split_config.subgraph_radius,
             device=self.device,
             log_handle=self.log_handle,
         )
@@ -275,18 +276,26 @@ class ProofreadPipeline:
 
         # Step initializations
         self.step_cnt += 1
-        self.log(f"\nStep {self.step_cnt}: Learned Merge Detection ({merge_config.search_mode})")
+        self.log(
+            f"\nStep {self.step_cnt}: Learned Merge Detection "
+            f"({merge_config.search_mode})"
+        )
         img_config = self._img_config(merge_config.patch_shape)
         step_output = self._step_dir(MLMergeProofreader.step_name)
 
         # Create dataset
-        DatasetClass = DenseSearchDataset if merge_config.search_mode == "dense" else SparseSearchDataset
+        DatasetClass = (
+            DenseSearchDataset
+            if merge_config.search_mode == "dense"
+            else SparseSearchDataset
+        )
         dataset = DatasetClass(
             self.graph,
             img_config,
             modality=merge_config.modality,
             min_search_size=merge_config.min_search_size,
             prefetch=merge_config.prefetch,
+            subgraph_radius=merge_config.subgraph_radius,
         )
 
         # Run proofreading

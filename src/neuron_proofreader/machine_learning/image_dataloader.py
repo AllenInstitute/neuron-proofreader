@@ -197,90 +197,43 @@ class PatchLoader(ABC):
         pass
 
     # --- Core Routines ---
-    def annotate_foreground(self, mask, nodes, offset, fill_val=1):
-        visited = set()
-        for i in nodes:
-            # Check whether to visit voxel
-            voxel_i = self.graph.node_local_voxel(i, offset)
-            if not img_util.is_contained(voxel_i, mask.shape):
-                continue
-
-            # Visit neighbors
-            for j in self.graph.neighbors(i):
-                if frozenset({i, j}) not in visited and j in nodes:
-                    voxel_j = self.graph.node_local_voxel(j, offset)
-                    voxels = geometry_util.make_digital_line(voxel_i, voxel_j)
-                    img_util.annotate_voxels(
-                        mask, voxels, self.mask_kernel_size, fill_val=fill_val
-                    )
-                    visited.add(frozenset({i, j}))
-
-    def annotate_fragment(self, mask, subgraph, offset, fill_val=1):
-        """Draws all subgraph edges onto mask in one vectorized pass."""
-        edges = subgraph.edge_list()
-        if not edges:
-            return
-
-        # Convert subgraph nodes to local patch voxels once
-        voxels = subgraph.nodes_local_voxels(
-            np.arange(subgraph.num_nodes()), offset
-        )
-        edge_arr = np.asarray(edges, dtype=int)
-        p1s, p2s = voxels[edge_arr[:, 0]], voxels[edge_arr[:, 1]]
-
-        # Keep only edges whose bounding box intersects the patch
-        shape = np.asarray(mask.shape)
-        in_box = np.all(
-            (np.maximum(p1s, p2s) >= 0) & (np.minimum(p1s, p2s) < shape),
-            axis=1,
-        )
-        if not np.any(in_box):
-            return
-
-        # Rasterize visible edges in one vectorized call
-        line_voxels = geometry_util.make_digital_lines(
-            p1s[in_box], p2s[in_box]
-        )
-        img_util.annotate_voxels(
-            mask, line_voxels, self.mask_kernel_size, fill_val=fill_val
-        )
-
-    def mask_depth(self, shape):
-        """Returns the BFS radius (in microns) needed to cover a patch."""
-        return np.sqrt(2) * np.max(shape) / (2 * self.graph.anisotropy.min())
-
-    def create_mask(self, center, shape, node, subgraph=None):
-        offset = img_util.get_offset(center, shape)
-        if subgraph is None:
-            subgraph = self.graph.rooted_subgraph(node, self.mask_depth(shape))
+    def create_mask(self, center, shape, node):
+        """Draw only the part of the fragment connected to this patch root."""
         mask = np.zeros(shape, dtype=np.float32)
-        self.annotate_fragment(mask, subgraph, offset, fill_val=1)
+        self.annotate_fragment(mask, node, img_util.get_offset(center, shape))
         return mask
 
-    def read_image(self, center, shape):
-        """
-        Reads the image patch specified by the given center and shape.
+    def annotate_fragment(self, mask, node, offset):
+        """Follow each branch from node until it first exits the patch."""
+        root = self.graph.node_local_voxel(node, offset)
+        if not img_util.is_contained(root, mask.shape):
+            return
 
-        Parameters
-        ----------
-        center : Tuple[int]
-            Center of image patch to be read.
-        shape : Tuple[int]
-            Center of image patch to be read.
+        # Draw the exit edge, but never follow it to a later re-entry.
+        stack = [(node, root)]
+        visited = {node}
+        starts, ends = [], []
+        while stack:
+            i, start = stack.pop()
+            for j in self.graph.neighbors(i):
+                if j in visited:
+                    continue
+                end = self.graph.node_local_voxel(j, offset)
+                starts.append(start)
+                ends.append(end)
+                if img_util.is_contained(end, mask.shape):
+                    visited.add(j)
+                    stack.append((j, end))
 
-        Returns
-        -------
-        patch : numpy.ndarray
-            Preprocessed image patch.
-        """
-        future = self.img.read_async(center, shape)
-        return self.finish_read(future, center, shape)
+        # Every line starts inside and advances one voxel per dominant step.
+        if starts:
+            voxels = geometry_util.make_digital_lines(
+                starts, ends, max_voxels=max(mask.shape)
+            )
+            img_util.annotate_voxels(mask, voxels, self.mask_kernel_size)
 
     def finish_read(self, future, center, shape):
-        """
-        Waits for a patch read started with "self.img.read_async" and
-        preprocesses it exactly as "read_image" does.
-        """
+        """Wait for a pending image read and preprocess the patch."""
         return self.preprocess(self.img.wait(future, center, shape))
 
     def preprocess(self, patch):
@@ -299,11 +252,6 @@ class PatchLoader(ABC):
     # --- Helpers ---
     def __getattr__(self, name):
         return getattr(self.config, name)
-
-    def get_foreground_nodes(self, node, radius):
-        xyz = self.graph.node_xyz[node]
-        nodes = self.graph.kdtree.query_ball_point(xyz, radius)
-        return nodes
 
     @staticmethod
     def stack(img, mask):
@@ -326,17 +274,10 @@ class DetectionPatchLoader(PatchLoader):
 
     # --- Implementation of Abstract Interface ---
     def __call__(self, node, read=None, subgraph_radius=None):
-        """Load the patch and reuse the mask traversal for its tree."""
+        """Bound the mask by the image crop and the tree by path length."""
         future, center, shape = read or self.read_async(node)
         img = self.finish_read(future, center, shape)
-
-        subgraph = None
-        if subgraph_radius is not None:
-            depth = self.mask_depth(shape)
-            subgraph = self.graph.rooted_subgraph(
-                node, max(depth, subgraph_radius)
-            )
-        mask = self.create_mask(center, shape, node, subgraph=subgraph)
+        mask = self.create_mask(center, shape, node)
 
         if self.fov_merge is not None:
             img = img_util.resize(img, self.patch_shape)
@@ -344,8 +285,7 @@ class DetectionPatchLoader(PatchLoader):
         patches = self.stack(img, mask)
         if subgraph_radius is None:
             return node, patches
-        if subgraph_radius < depth:
-            subgraph = subgraph.rooted_subgraph(0, subgraph_radius)
+        subgraph = self.graph.rooted_subgraph(node, subgraph_radius)
         return node, patches, subgraph_to_tree_sample(subgraph, 0)
 
     def read_async(self, node):
@@ -360,16 +300,17 @@ class DetectionPatchLoader(PatchLoader):
 class DetectionBatchLoader(PatchLoader):
 
     def __call__(self, nodes, read=None):
-        """Loads the image+mask crop covering a spatial batch of nodes."""
-        if read is not None:
-            future, center, shape = read
-            img = self.finish_read(future, center, shape)
-        else:
-            center, shape = self.compute_patch_specs(nodes)
-            img = self.read_image(center, shape)
+        """Share the image read but trace a separate mask for each crop."""
+        future, center, shape = read or self.read_async(nodes)
+        img = self.finish_read(future, center, shape)
+
+        # A branch can exit a single crop without leaving the batch window.
         offset = center - shape // 2
-        mask = self.create_mask(center, shape, nodes[len(nodes) // 2])
-        return nodes, self.stack(img, mask), offset
+        for node in nodes:
+            voxel = self.graph.node_voxel(node)
+            slices = img_util.get_slices(voxel - offset, self.patch_shape)
+            mask = self.create_mask(voxel, self.patch_shape, node)
+            yield node, self.stack(img[slices], mask)
 
     def read_async(self, nodes):
         """Starts an asynchronous image read for the batch bounding box."""
@@ -377,16 +318,12 @@ class DetectionBatchLoader(PatchLoader):
         return self.img.read_async(center, shape), center, shape
 
     def compute_patch_specs(self, nodes):
-        # Compute bounding box
-        centers = np.array([self.graph.node_voxel(i) for i in nodes])
-        buffer = np.array(self.patch_shape) // 2
-        start = centers.min(axis=0) - buffer
-        end = centers.max(axis=0) + buffer
-
-        # Image patch location
-        shape = (end - start).astype(int)
-        center = (start + shape // 2).astype(int)
-        return center, shape
+        """Cover the full extent of every crop, including odd sizes."""
+        centers = self.graph.nodes_local_voxels(nodes, offset=(0, 0, 0))
+        first = centers.min(axis=0)
+        start = first - np.asarray(self.patch_shape) // 2
+        shape = centers.max(axis=0) - first + self.patch_shape
+        return start + shape // 2, shape
 
 
 class ProposalPatchLoader(PatchLoader):

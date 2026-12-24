@@ -19,6 +19,7 @@ import torch
 from scipy.interpolate import splev, splprep
 
 from arborist.skeleton_graph import SkeletonGraph
+from neuron_proofreader.configs import DEFAULT_SUBGRAPH_RADIUS
 from neuron_proofreader.machine_learning.image_dataloader import (
     ProposalPatchLoader,
 )
@@ -114,8 +115,7 @@ class ProposalPatchExtractor:
         img, offset = self.patch_loader(proposal, read=read)
         mask = np.zeros(img.shape, dtype=np.float32)
         for node in proposal:
-            voxels = self.branch_voxels(node, offset, img.shape)
-            img_util.annotate_voxels(mask, voxels, self.mask_kernel_size)
+            self.patch_loader.annotate_fragment(mask, node, offset)
         i, j = (self.graph.node_local_voxel(n, offset) for n in proposal)
         img_util.annotate_voxels(
             mask, geometry_util.make_digital_line(i, j), self.mask_kernel_size
@@ -128,33 +128,6 @@ class ProposalPatchExtractor:
             patch = self.transform(patch)
         # numpy's float16 cast is slow enough to dominate batch assembly
         return torch.from_numpy(patch).to(torch.float16).numpy()
-
-    def branch_voxels(self, node, offset, shape):
-        """
-        Gets the voxels (in patch coordinates) of the branch containing the
-        given node, clipped to the patch.
-        """
-        # Traverse branch edges inside the patch
-        start_voxel = self.graph.node_local_voxel(node, offset)
-        queue = [(node, start_voxel)]
-        visited = {node}
-        p1s, p2s = [], []
-        while queue:
-            i, voxel_i = queue.pop()
-            for j in self.graph.neighbors(i):
-                if j in visited:
-                    continue
-                voxel_j = self.graph.node_local_voxel(j, offset)
-                if img_util.is_contained(voxel_j, shape):
-                    p1s.append(voxel_i)
-                    p2s.append(voxel_j)
-                    queue.append((j, voxel_j))
-                    visited.add(j)
-
-        # Rasterize branch edges in one vectorized call
-        if not p1s:
-            return np.empty((0, 3), dtype=int)
-        return geometry_util.make_digital_lines(p1s, p2s)
 
 
 # --- Tree samples ---
@@ -251,7 +224,7 @@ def _linear_bridge(xyz_i, xyz_j, spacing):
 def proposal_rooted_subgraph(
     graph,
     proposal,
-    depth,
+    subgraph_radius,
     node_spacing=None,
     bridge_mode="linear",
     spline_context=16.0,
@@ -261,7 +234,7 @@ def proposal_rooted_subgraph(
 
     Node 0 is a virtual root at the bridge midpoint. Two bridge paths lead
     from the root to each proposal endpoint, then the skeleton is expanded
-    outward until the path length from the root reaches depth.
+    outward while the path length is less than the subgraph radius.
 
     Parameters
     ----------
@@ -269,8 +242,8 @@ def proposal_rooted_subgraph(
         Fragments graph.
     proposal : Frozenset[int]
         Pair of node IDs forming the proposal.
-    depth : float
-        Maximum path length (microns) from the root to any subgraph node.
+    subgraph_radius : float
+        Path-length cutoff in microns for expansion beyond the bridge.
     node_spacing : float, optional
         Bridge node spacing. Defaults to graph.node_spacing.
     bridge_mode : {"linear", "spline"}, optional
@@ -330,7 +303,7 @@ def proposal_rooted_subgraph(
         # Sort neighbors for deterministic node IDs and curve decomposition.
         for v in sorted(graph.neighbors(u)):
             dist_v = dist_u + graph.dist(u, v)
-            if v not in visited and dist_v < depth:
+            if v not in visited and dist_v < subgraph_radius:
                 idx = subgraph.add_node(None)
                 subgraph.add_edge(node_mapping[u], idx, None)
                 node_mapping[v] = idx
@@ -353,8 +326,8 @@ class ProposalTreeFeatureExtractor:
 
     Parameters
     ----------
-    max_depth : float, optional
-        Subgraph depth in microns from the proposal center. Default is 100.
+    subgraph_radius : float, optional
+        Path-length cutoff in microns from the proposal midpoint.
     min_curve_len : int, optional
         Curves shorter than this are zero-padded. Should match
         curve_segment_len in the Arborist config. Default is 10.
@@ -372,7 +345,7 @@ class ProposalTreeFeatureExtractor:
 
     def __init__(
         self,
-        max_depth=100,
+        subgraph_radius=DEFAULT_SUBGRAPH_RADIUS,
         min_curve_len=10,
         node_spacing=None,
         bridge_mode="linear",
@@ -380,7 +353,7 @@ class ProposalTreeFeatureExtractor:
         transform=None,
         graph_transform=None,
     ):
-        self.max_depth = max_depth
+        self.subgraph_radius = subgraph_radius
         self.min_curve_len = min_curve_len
         self.node_spacing = node_spacing
         self.bridge_mode = bridge_mode
@@ -391,7 +364,7 @@ class ProposalTreeFeatureExtractor:
     @property
     def config(self):
         return {
-            "max_depth": self.max_depth,
+            "subgraph_radius": self.subgraph_radius,
             "min_curve_len": self.min_curve_len,
             "node_spacing": self.node_spacing,
             "bridge_mode": self.bridge_mode,
@@ -425,7 +398,7 @@ class ProposalTreeFeatureExtractor:
         subgraph, _ = proposal_rooted_subgraph(
             graph,
             proposal,
-            self.max_depth,
+            self.subgraph_radius,
             node_spacing=self.node_spacing,
             bridge_mode=self.bridge_mode,
             spline_context=self.spline_context,
