@@ -56,28 +56,28 @@ def warm_start(
 
 def load_detector(path: Path, device="cpu", *, vision_factory=None):
     """Restore a classifier or proofreading model and its calibration."""
-    state = torch.load(path, weights_only=True, map_location="cpu")
-    model = detector_from_checkpoint(state, vision_factory=vision_factory)
-    del state["state_dict"]
-    return model.to(device).eval(), state
+    ckpt = torch.load(path, weights_only=True, map_location="cpu")
+    model = detector_from_ckpt(ckpt, vision_factory=vision_factory)
+    del ckpt["state_dict"]
+    return model.to(device).eval(), ckpt
 
 
-def detector_from_checkpoint(state: Mapping, *, vision_factory=None):
+def detector_from_ckpt(ckpt: Mapping, *, vision_factory=None):
     """Build a native detector from an already loaded training checkpoint."""
-    cfg = state["config"]
+    cfg = ckpt["config"]
     kind = cfg.get("model_type")
     if kind == "GraphOnly":
-        model = ArboristClassifier.from_checkpoint(state)
+        model = ArboristClassifier.from_checkpoint(ckpt)
     elif kind == "resnet3d":
         model = ResNet3D18.from_config(cfg)
-        model.load_state_dict(state["state_dict"])
+        model.load_state_dict(ckpt["state_dict"])
     else:
         # Older split checkpoints only tagged the graph head settings.
         split = kind == SplitModel.model_type or (
             kind is None and "gnn_hidden_dim" in cfg
         )
         cls = SplitModel if split else MergeModel
-        model = cls.from_checkpoint(state, vision_factory=vision_factory)
+        model = cls.from_checkpoint(ckpt, vision_factory=vision_factory)
     return model
 
 
